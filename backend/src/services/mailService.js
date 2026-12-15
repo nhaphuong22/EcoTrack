@@ -20,7 +20,8 @@ function transport() {
     port,
     // Port 465 speaks TLS from the first byte; 587 upgrades with STARTTLS.
     secure: process.env.SMTP_SECURE ? truthy(process.env.SMTP_SECURE) : port === 465,
-    auth: process.env.SMTP_USER ? { user: process.env.SMTP_USER, pass: process.env.SMTP_PASSWORD || '' } : undefined,
+    requireTLS: process.env.SMTP_HOST === 'smtp.gmail.com',
+    auth: process.env.SMTP_USER ? { user: process.env.SMTP_USER, pass: process.env.SMTP_HOST === 'smtp.gmail.com' ? (process.env.SMTP_PASSWORD || '').replace(/\s/g, '') : process.env.SMTP_PASSWORD || '' } : undefined,
     connectionTimeout: 10000,
     greetingTimeout: 10000,
     socketTimeout: 15000,
@@ -115,3 +116,50 @@ async function sendInvitationEmail(payload) {
 }
 
 module.exports = { sendInvitationEmail, invitationTemplate, inviteUrl, isConfigured, useTransport, resetTransport };
+
+function previewReset() {
+  return process.env.NODE_ENV === 'development' && process.env.RESET_MAIL_PREVIEW === 'true'
+    && ['localhost', '127.0.0.1'].includes(new URL(process.env.APP_FRONTEND_URL || 'http://localhost:3000').hostname);
+}
+let verifiedTransport;
+let validUntil = 0;
+let checking;
+async function canSendReset() {
+  if (previewReset()) return true;
+  const { SMTP_HOST, SMTP_FROM, SMTP_USER, SMTP_PASSWORD } = process.env;
+  if (!injected && (!isConfigured() || SMTP_FROM.includes('your-mailbox')
+    || SMTP_USER?.startsWith('your-') || SMTP_PASSWORD?.startsWith('your-')
+    || (SMTP_HOST === 'smtp.gmail.com' && (!SMTP_USER || !SMTP_PASSWORD)))) return false;
+  const sender = transport();
+  if (sender === verifiedTransport && Date.now() < validUntil) return checking;
+  verifiedTransport = sender;
+  validUntil = Date.now() + 60000;
+  // Check provider availability before looking up any recipient.
+  checking = sender.verify().then(() => true).catch((err) => {
+    validUntil = Date.now() + 10000;
+    console.warn('[EcoTrack] SMTP verification failed:', err.code || 'unavailable');
+    return false;
+  });
+  return checking;
+}
+async function sendPasswordReset(to, token) {
+  const url = new URL(process.env.APP_FRONTEND_URL || 'http://localhost:3000');
+  if (url.protocol !== 'https:' && !['localhost', '127.0.0.1'].includes(url.hostname)) throw new Error('HTTPS required');
+  url.hash = 'reset=' + token;
+  const link = url.toString();
+  const subject = 'Đặt lại mật khẩu EcoTrack';
+  const note = 'Liên kết chỉ dùng được một lần trong 15 phút. Nếu bạn không yêu cầu đổi mật khẩu, hãy bỏ qua email này.';
+  const text = subject + '\n\n' + link + '\n\n' + note;
+  if (previewReset()) {
+    const file = require('path').resolve(__dirname, '../../.reset-preview.txt');
+    await require('fs/promises').writeFile(file, text, { mode: 0o600 });
+    return;
+  }
+  await transport().sendMail({
+    from: process.env.SMTP_FROM, to, subject, text,
+    html: '<div style="font:16px Arial;color:#0c3a3e"><h2>EcoTrack</h2><p>Bạn đã yêu cầu đặt lại mật khẩu.</p>'
+      + '<p><a href="' + escape(link) + '">Đặt mật khẩu mới</a></p><p>' + note + '</p></div>',
+  });
+}
+module.exports.sendPasswordReset = sendPasswordReset;
+module.exports.canSendReset = canSendReset;

@@ -59,4 +59,24 @@ router.post('/logout', async (req, res, next) => {
     res.json({ message: 'Signed out.' });
   } catch (error) { next(error); }
 });
+const { requestReset, resetPassword } = require('../services/passwordReset');
+const { canSendReset } = require('../services/mailService');
+router.post('/forgot-password', limit, async (req, res, next) => {
+  try {
+    const { email } = credentials.pick({ email: true }).parse(req.body);
+    if (!await canSendReset()) return res.status(503).json({ detail: 'Email unavailable.' });
+    // Respond independently of account lookup and mail delivery.
+    res.sendStatus(202);
+    requestReset(email).catch(() => console.error('[EcoTrack] Password reset delivery failed.'));
+  } catch (error) { next(error); }
+});
+router.post('/reset-password', limit, async (req, res, next) => {
+  try {
+    const { token, password } = credentials.pick({ password: true })
+      .extend({ token: z.string().regex(/^[a-f0-9]{64}$/) }).parse(req.body);
+    if (!await resetPassword(token, password)) return res.status(400).json({ detail: 'Invalid or expired link.' });
+    res.setHeader('Set-Cookie', sessionCookie(req, '', 0));
+    res.sendStatus(204);
+  } catch (error) { next(error); }
+});
 module.exports = router;

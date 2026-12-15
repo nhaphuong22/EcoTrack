@@ -1,0 +1,5 @@
+CREATE TABLE IF NOT EXISTS "password_resets" (
+  "user_id" UUID PRIMARY KEY REFERENCES "users"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+  "token_hash" VARCHAR(64) NOT NULL UNIQUE,
+  "expires_at" TIMESTAMPTZ NOT NULL
+);

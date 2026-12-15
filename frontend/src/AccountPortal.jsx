@@ -22,6 +22,8 @@ import { accountApi, API_BASE_URL } from './services/api';
 import Sidebar from './components/layout/Sidebar';
 import Header from './components/layout/Header';
 import BrandMark from './components/layout/BrandMark';
+import PasswordRecovery from './PasswordRecovery';
+import LoginPage from './LoginPage';
 import PortalSparkline from './components/portal/PortalSparkline';
 
 const field = 'field';
@@ -60,6 +62,19 @@ export default function AccountPortal() {
   const [user, setUser] = useState(null);
   const [adminDashboard, setAdminDashboard] = useState(() => window.location.pathname === '/dashboard');
   const [checking, setChecking] = useState(true);
+  const [recovery, setRecovery] = useState(() =>
+    window.location.hash.startsWith('#reset=') ? { token: window.location.hash.slice(7) } : null
+  );
+  useEffect(() => {
+    function readResetLink() {
+      if (!window.location.hash.startsWith('#reset=')) return;
+      setRecovery({ token: window.location.hash.slice(7) });
+      window.history.replaceState({}, '', window.location.pathname + window.location.search);
+    }
+    readResetLink();
+    window.addEventListener('hashchange', readResetLink);
+    return () => window.removeEventListener('hashchange', readResetLink);
+  }, []);
   const [register, setRegister] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -103,7 +118,9 @@ export default function AccountPortal() {
     const code = url.searchParams.get('auth_error');
     if (code) {
       setGoogleError(
-        code === 'google_link_required'
+        code === 'google_unconfigured'
+          ? 'Đăng nhập Google chưa được cấu hình. Vui lòng dùng email và mật khẩu.'
+          : code === 'google_link_required'
           ? 'Email này đã có tài khoản. Hãy đăng nhập bằng mật khẩu, sau đó chọn Liên kết Google.'
           : 'Đăng nhập Google chưa thành công. Vui lòng thử lại.'
       );
@@ -276,7 +293,12 @@ export default function AccountPortal() {
       await accountApi.post(`/api/v1/auth/${register ? 'register' : 'login'}`, values);
       await reloadIdentity();
     } catch (err) {
-      setError(message(err));
+      const status = err.response?.status;
+      if (register) setError(message(err));
+      else if (status === 401) setError('Email hoặc mật khẩu chưa chính xác.');
+      else if (status === 429) setError('Bạn đã thử quá nhiều lần. Vui lòng thử lại sau.');
+      else if (status === 400 || status === 422) setError('Vui lòng kiểm tra lại email và mật khẩu.');
+      else setError('Không thể kết nối với hệ thống. Vui lòng thử lại.');
     } finally {
       setBusy(false);
     }
@@ -354,6 +376,13 @@ export default function AccountPortal() {
     document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
+  if (recovery) {
+    return <PasswordRecovery key={recovery.token ?? "request"} {...recovery} onBack={() => {
+      if (recovery.token !== undefined) window.location.replace('/');
+      else setRecovery(null);
+    }} />;
+  }
+
   if (checking) {
     return (
       <main className="grid min-h-screen place-items-center bg-ground text-sm text-muted">
@@ -372,6 +401,26 @@ export default function AccountPortal() {
           onLogout={logout}
         />
       </Suspense>
+    );
+  }
+
+  if (!user && !register) {
+    const clearError = () => {
+      setError('');
+      setGoogleError('');
+    };
+    return (
+      <LoginPage
+        busy={busy}
+        error={error || googleError}
+        clearError={clearError}
+        onForgot={(email) => { clearError(); setRecovery({ email }); }}
+        onSubmit={authenticate}
+        onRegister={() => {
+          clearError();
+          setRegister(true);
+        }}
+      />
     );
   }
 

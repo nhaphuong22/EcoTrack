@@ -61,3 +61,5 @@ _bmad-output/party-mode/
 docs/
 experiments/logs/
 **/experiments/logs/
+
+backend/.reset-preview.txt
