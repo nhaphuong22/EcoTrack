@@ -12,7 +12,16 @@ function createGoogleRouter({ exchange = google.exchange } = {}) {
   const router = express.Router();
   router.get('/start', async (req, res) => {
     try {
-      const config = google.configuration();
+      let config;
+      try {
+        config = google.configuration();
+      } catch (error) {
+        if (!req.get('accept')?.includes('text/html')) throw error;
+        const destination = new URL(process.env.APP_FRONTEND_URL || 'http://localhost:3000');
+        if (!['http:', 'https:'].includes(destination.protocol)) throw error;
+        destination.searchParams.set('auth_error', 'google_unconfigured');
+        return res.redirect(destination.toString());
+      }
       const user = await resolveSession(req);
       const state = randomBytes(32).toString('hex');
       const browser = randomBytes(32).toString('hex');

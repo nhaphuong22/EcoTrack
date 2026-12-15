@@ -44,12 +44,49 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('Resident account portal', () => {
+  it('validates the login form and toggles password visibility', async () => {
+    render(<AccountPortal />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Đăng nhập' }));
+    expect(screen.getByLabelText('Email')).toHaveFocus();
+    expect(screen.getByText('Vui lòng nhập mật khẩu.')).toBeInTheDocument();
+    expect(accountApi.post).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByLabelText('Hiện mật khẩu'));
+    expect(screen.getByLabelText('Mật khẩu')).toHaveAttribute('type', 'text');
+    fireEvent.click(screen.getByLabelText('Ẩn mật khẩu'));
+    expect(screen.getByLabelText('Mật khẩu')).toHaveAttribute('type', 'password');
+  });
+
+  it('shows a localized login error and loads the resident portal after retry', async () => {
+    accountApi.post.mockRejectedValueOnce(signedOut).mockImplementationOnce(async () => {
+      currentUser = resident;
+      return { data: {} };
+    });
+    render(<AccountPortal />);
+    const button = await screen.findByRole('button', { name: 'Đăng nhập' });
+    fireEvent.change(screen.getByLabelText('Email'), { target: { value: resident.email } });
+    fireEvent.change(screen.getByLabelText('Mật khẩu'), { target: { value: 'LongPassword123' } });
+    fireEvent.click(button);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Email hoặc mật khẩu chưa chính xác.');
+    expect(accountApi.post).toHaveBeenCalledWith('/api/v1/auth/login', {
+      email: resident.email, password: 'LongPassword123',
+    });
+    fireEvent.click(button);
+    expect(await screen.findByText('10.00 kWh')).toBeInTheDocument();
+  });
   it('requires sign-in before requesting any household data', async () => {
     render(<AccountPortal />);
     expect(await screen.findByRole('heading', { name: 'Đăng nhập' })).toBeInTheDocument();
     expect(accountApi.get).toHaveBeenCalledTimes(1);
     expect(Source.instances).toHaveLength(0);
     expect(screen.getByRole('link', { name: 'Tiếp tục bằng Google' })).toHaveAttribute('href', 'http://localhost:5000/api/v1/auth/google/start');
+  });
+  it('displays the Vietnamese fallback when Google is not configured', async () => {
+    window.history.replaceState({}, '', '/?auth_error=google_unconfigured');
+    render(<AccountPortal />);
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Đăng nhập Google chưa được cấu hình. Vui lòng dùng email và mật khẩu.'
+    );
+    expect(window.location.search).toBe('');
   });
   it('explains when Google requires linking an existing password account', async () => {
     window.history.replaceState({}, '', '/?auth_error=google_link_required');

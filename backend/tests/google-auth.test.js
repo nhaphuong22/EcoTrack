@@ -106,6 +106,13 @@ describe('Google account login/registration', () => {
     expect(result.headers.location).toBe('http://localhost:3000/');
     expect(mock.user.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { google_sub: 'google-subject-1' } }));
   });
+  it('returns browsers to EcoTrack when Google credentials are placeholders', async () => {
+    process.env.GOOGLE_CLIENT_ID = 'your-google-web-client-id';
+    const res = await request(app).get('/api/v1/auth/google/start').set('Accept', 'text/html');
+    expect(res.status).toBe(302);
+    expect(res.headers.location).toBe('http://localhost:3000/?auth_error=google_unconfigured');
+  });
+
   it('fails closed without provider configuration', async () => {
     delete process.env.GOOGLE_CLIENT_SECRET;
     expect((await request(app).get('/api/v1/auth/google/start')).status).toBe(503);

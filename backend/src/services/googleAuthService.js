@@ -6,7 +6,7 @@ function configuration() {
   const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
   const redirectUri = process.env.GOOGLE_REDIRECT_URI;
   const frontend = process.env.APP_FRONTEND_URL || 'http://localhost:3000';
-  if (!clientId || !clientSecret || !redirectUri) throw new Error('Google sign-in is not configured.');
+  if (!clientId || !clientSecret || !redirectUri || clientId.startsWith('your-') || clientSecret.startsWith('your-')) throw new Error('Google sign-in is not configured.');
   for (const value of [redirectUri, frontend]) {
     const url = new URL(value);
     if (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(url.hostname))) {
