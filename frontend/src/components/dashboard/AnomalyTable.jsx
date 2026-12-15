@@ -1,4 +1,4 @@
-import { CheckCircle2, Download, Sparkles } from 'lucide-react';
+import { CheckCircle2, Download, Sparkles, ShieldAlert } from 'lucide-react';
 import { format, parseISO } from 'date-fns';
 
 function formatLocalTimestamp(iso) {
@@ -72,7 +72,7 @@ function exportAnomaliesCsv(anomalies) {
   URL.revokeObjectURL(url);
 }
 
-export default function AnomalyTable({ anomalies, loading, onAskCopilot }) {
+export default function AnomalyTable({ anomalies, loading, onAskCopilot, onHandleAnomaly }) {
   if (loading) {
     return (
       <div className="panel space-y-px overflow-hidden bg-line" aria-busy="true">
@@ -135,13 +135,26 @@ export default function AnomalyTable({ anomalies, loading, onAskCopilot }) {
                 SEVERITY_CONFIG.Low;
               const statusKey = String(anom.status || 'OPEN').toUpperCase();
               const statusCfg = STATUS_CONFIG[statusKey] || STATUS_CONFIG.OPEN;
+              const isPending = statusKey === 'OPEN' || statusKey === 'ACKNOWLEDGED';
               const ts = formatLocalTimestamp(anom.timestamp);
               const desc = cleanDescription(anom.description);
 
               return (
-                <tr key={anom.id} className="align-middle hover:bg-sunken/60">
+                <tr
+                  key={anom.id}
+                  className={`align-middle transition-colors ${
+                    statusKey === 'OPEN'
+                      ? 'bg-crit-bg/45 hover:bg-crit-bg/70'
+                      : statusKey === 'ACKNOWLEDGED'
+                      ? 'bg-warn-bg/40 hover:bg-warn-bg/65'
+                      : 'opacity-75 hover:bg-sunken/60'
+                  }`}
+                >
                   <td className="px-5 py-3.5">
                     <div className="flex flex-wrap items-center gap-2">
+                      {statusKey === 'OPEN' && (
+                        <span className="h-2 w-2 shrink-0 animate-ping rounded-full bg-crit" aria-hidden="true" />
+                      )}
                       <span className="font-semibold text-ink">{anom.subsystem || 'Hệ thống tòa nhà'}</span>
                       <span className={`chip ${sevCfg.chip}`}>{sevCfg.label}</span>
                     </div>
@@ -170,16 +183,34 @@ export default function AnomalyTable({ anomalies, loading, onAskCopilot }) {
                     <span className={`chip ${statusCfg.chip}`}>{statusCfg.label}</span>
                   </td>
                   <td className="px-5 py-3.5 text-right">
-                    <button
-                      id={`ask-copilot-${anom.id}`}
-                      type="button"
-                      onClick={() => onAskCopilot?.(anom)}
-                      className="btn btn-sm border border-shell/20 bg-ok-bg/60 text-shell hover:bg-ok-bg"
-                      title="Hỏi Copilot về sự cố này"
-                    >
-                      <Sparkles size={13} aria-hidden="true" />
-                      Copilot
-                    </button>
+                    <div className="inline-flex items-center justify-end gap-1.5">
+                      {onHandleAnomaly && (
+                        <button
+                          id={`resolve-anomaly-${anom.id}`}
+                          type="button"
+                          onClick={() => onHandleAnomaly(anom)}
+                          className={`btn btn-sm ${
+                            isPending
+                              ? 'bg-crit text-white hover:opacity-90'
+                              : 'btn-quiet'
+                          }`}
+                          title="Chọn phương án xử lý và gửi thông báo"
+                        >
+                          <ShieldAlert size={13} aria-hidden="true" />
+                          <span>{isPending ? 'Xử lý' : 'Chi tiết'}</span>
+                        </button>
+                      )}
+                      <button
+                        id={`ask-copilot-${anom.id}`}
+                        type="button"
+                        onClick={() => onAskCopilot?.(anom)}
+                        className="btn btn-sm border border-shell/20 bg-ok-bg/60 text-shell hover:bg-ok-bg"
+                        title="Hỏi Copilot về sự cố này"
+                      >
+                        <Sparkles size={13} aria-hidden="true" />
+                        Copilot
+                      </button>
+                    </div>
                   </td>
                 </tr>
               );

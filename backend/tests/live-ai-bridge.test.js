@@ -18,8 +18,9 @@ global.__mockPrisma = mockPrisma;
 
 import request from 'supertest';
 import app from './helpers/adminApp';
-import { getHourlyBuildingSeries } from '../src/utils/liveSeries';
+import { getHourlyBuildingSeries, getCurrentBuildingLivePoint } from '../src/utils/liveSeries';
 import { evaluateLiveReadings } from '../src/services/anomalyService';
+import { listActiveFaultKeys } from '../src/services/ingestService';
 import { readingEmitter } from '../src/services/readingStreamService';
 import streamRouter from '../src/routes/stream';
 
@@ -169,6 +170,34 @@ describe('Live DB forecast & live anomaly detection bridge', () => {
     expect(readingEmitter.listenerCount('anomaly')).toBe(0);
   });
 
+  it('skips downtime restart gaps when reconstructing recent_meter_hourly_kwhs for sub-minute readings', async () => {
+    const now = new Date();
+    // First 4 prior readings are normal 4s ticks (0.02 kWh / 4s = 18 kWh/h), preceded by a 10-minute restart gap (0.02 kWh / 600s)
+    mockPrisma.meterReading.findMany.mockResolvedValue([
+      { timestamp: new Date(now.getTime() - 4000), meter_reading_kwh: 0.02, outdoor_temperature_c: 26.0 },
+      { timestamp: new Date(now.getTime() - 8000), meter_reading_kwh: 0.02, outdoor_temperature_c: 25.5 },
+      { timestamp: new Date(now.getTime() - 12000), meter_reading_kwh: 0.02, outdoor_temperature_c: 26.5 },
+      { timestamp: new Date(now.getTime() - 16000), meter_reading_kwh: 0.02, outdoor_temperature_c: 26.0 },
+      { timestamp: new Date(now.getTime() - 616000), meter_reading_kwh: 0.02, outdoor_temperature_c: 25.0 },
+    ]);
+
+    global.fetch = vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => [] });
+
+    const intervalMap = new Map([[`office_tower_01:z1:${now.toISOString()}`, 4]]);
+    await evaluateLiveReadings([{
+      building_id: 'office_tower_01',
+      zone_id: 'z1',
+      meter_id: 'meter-z1',
+      timestamp: now,
+      meter_reading_kwh: 0.02,
+      outdoor_temperature_c: 29.0,
+    }], intervalMap);
+
+    const payload = JSON.parse(global.fetch.mock.calls[0][1].body);
+    expect(payload.items[0].recent_meter_hourly_kwhs).toEqual([18, 18, 18]);
+    expect(payload.items[0].expected_temperature_c).toBe(26.0);
+  });
+
   it('GET /api/v1/energy/metrics aggregates live DB series and active anomalies when >= 24h exist', async () => {
     const startMs = Date.now() - 26 * 3600 * 1000;
     const rows = Array.from({ length: 25 }, (_, i) => ({
@@ -193,5 +222,141 @@ describe('Live DB forecast & live anomaly detection bridge', () => {
     expect(res.body.total_anomalies_detected).toBe(1);
     expect(res.body.estimated_waste_cost_vnd).toBe(33179);
     expect(res.body.estimated_waste_cost_usd).toBe(1.34);
+  });
+
+  it('computes scaled live_point from current-hour ticks and includes it in /api/v1/energy/timeseries', async () => {
+    const now = new Date();
+    const hourStart = new Date(Date.UTC(
+      now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), now.getUTCHours(), 0, 10, 0
+    ));
+    const t2 = new Date(hourStart.getTime());
+    const t1 = new Date(t2.getTime() - 3000);
+
+    mockPrisma.$queryRaw.mockResolvedValueOnce([
+      { timestamp: t2, zone_sum: 0.2, total_sum: 0.2, temp: 29.5 },
+      { timestamp: t1, zone_sum: 0.15, total_sum: 0.15, temp: 29.0 },
+    ]);
+
+    const livePoint = await getCurrentBuildingLivePoint('office_tower_01');
+    expect(livePoint).toEqual({
+      timestamp: t2.toISOString(),
+      meter_reading_kwh: 240,
+      outdoor_temperature_c: 29.5,
+      is_live: true,
+    });
+
+    await request(app).post('/api/v1/energy/cache/clear');
+    // Call 1: getHourlyBuildingSeries (<25h so GET fallback), Call 2: getCurrentBuildingLivePoint
+    mockPrisma.$queryRaw
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([
+        { timestamp: t2, zone_sum: 0.25, total_sum: null, temp: 30.0 },
+        { timestamp: t1, zone_sum: 0.15, total_sum: null, temp: 29.0 },
+      ]);
+    global.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ building_id: 'office_tower_01', data: [{ timestamp: '2026-12-15T14:00:00Z', meter_reading_kwh: 120 }] }),
+    });
+
+    const res = await request(app).get('/api/v1/energy/timeseries?limit=24');
+    expect(res.status).toBe(200);
+    expect(res.body.data).toHaveLength(1);
+    expect(res.body.live_point).toEqual(expect.objectContaining({
+      timestamp: t2.toISOString(),
+      meter_reading_kwh: 300,
+      is_live: true,
+    }));
+  });
+
+  it('keeps fault active when IGNORED, snoozes briefly then re-alerts, and stops only on RESOLVED without false alerts while cooling', async () => {
+    const now = new Date();
+    mockPrisma.meterReading.findMany.mockResolvedValue([
+      { timestamp: new Date(now.getTime() - 3000), meter_reading_kwh: 0.015 },
+    ]);
+    global.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ([{
+        building_id: 'office_tower_01',
+        zone_id: 'z3',
+        meter_id: 'meter-z3',
+        timestamp: now.toISOString(),
+        subsystem: 'Khu vực z3 (Live)',
+        severity: 'CRITICAL',
+        anomaly_score: 0.9,
+        actual_kwh: 48.0,
+        predicted_kwh: 18.0,
+        delta_kwh: 30.0,
+        outdoor_temp_c: 42.0,
+      }]),
+    });
+    mockPrisma.anomalyEvent.create.mockImplementation(async ({ data }) => ({
+      ...data,
+      timestamp: new Date(data.timestamp),
+    }));
+
+    const intervalMap = new Map([[`office_tower_01:z3:${now.toISOString()}`, 3]]);
+
+    // 1. ACKNOWLEDGED incident stays protected from duplicate OPEN creation
+    mockPrisma.anomalyEvent.findFirst.mockResolvedValueOnce({
+      id: 'ANOM-LIVE-ACK',
+      status: 'ACKNOWLEDGED',
+      actual_reading: 45.0,
+      snapshot: { outdoor_temp_c: 40.0 },
+    });
+    expect(await evaluateLiveReadings([{
+      building_id: 'office_tower_01', zone_id: 'z3', meter_id: 'meter-z3', timestamp: now, meter_reading_kwh: 0.04, outdoor_temperature_c: 42,
+    }], intervalMap)).toHaveLength(0);
+
+    // 2. Newly RESOLVED incident suppresses repeat alerts during 45s cooling grace period
+    mockPrisma.anomalyEvent.findFirst.mockResolvedValueOnce({
+      id: 'ANOM-LIVE-RES',
+      status: 'RESOLVED',
+      actual_reading: 60.0,
+      snapshot: { outdoor_temp_c: 48.0 },
+      status_history: [{ status: 'RESOLVED', updated_at: new Date(now.getTime() - 6000).toISOString() }],
+      timestamp: new Date(now.getTime() - 20000),
+    });
+    expect(await evaluateLiveReadings([{
+      building_id: 'office_tower_01', zone_id: 'z3', meter_id: 'meter-z3', timestamp: now, meter_reading_kwh: 0.04, outdoor_temperature_c: 42,
+    }], intervalMap)).toHaveLength(0);
+
+    // 3. IGNORED incident snoozes <18s, then re-alerts if fault still burns >=18s later
+    mockPrisma.anomalyEvent.findFirst.mockResolvedValueOnce({
+      id: 'ANOM-LIVE-IGN',
+      status: 'IGNORED',
+      actual_reading: 55.0,
+      snapshot: { outdoor_temp_c: 48.0 },
+      status_history: [{ status: 'IGNORED', updated_at: new Date(now.getTime() - 5000).toISOString() }],
+      timestamp: new Date(now.getTime() - 10000),
+    });
+    expect(await evaluateLiveReadings([{
+      building_id: 'office_tower_01', zone_id: 'z3', meter_id: 'meter-z3', timestamp: now, meter_reading_kwh: 0.04, outdoor_temperature_c: 42,
+    }], intervalMap)).toHaveLength(0);
+
+    mockPrisma.anomalyEvent.findFirst.mockResolvedValueOnce({
+      id: 'ANOM-LIVE-IGN',
+      status: 'IGNORED',
+      actual_reading: 55.0,
+      snapshot: { outdoor_temp_c: 48.0 },
+      status_history: [{ status: 'IGNORED', updated_at: new Date(now.getTime() - 25000).toISOString() }],
+      timestamp: new Date(now.getTime() - 30000),
+    });
+    expect(await evaluateLiveReadings([{
+      building_id: 'office_tower_01', zone_id: 'z3', meter_id: 'meter-z3', timestamp: now, meter_reading_kwh: 0.04, outdoor_temperature_c: 42,
+    }], intervalMap)).toHaveLength(1);
+
+    // 4. listActiveFaultKeys keeps recent IGNORED fault active, clears when newest row is RESOLVED
+    mockPrisma.anomalyEvent.findMany.mockResolvedValueOnce([
+      { building_id: 'office_tower_01', status: 'IGNORED', snapshot: { zone_id: 'z3' } },
+    ]);
+    expect(await listActiveFaultKeys()).toEqual([{ building_id: 'office_tower_01', zone_id: 'z3' }]);
+
+    mockPrisma.anomalyEvent.findMany.mockResolvedValueOnce([
+      { building_id: 'office_tower_01', status: 'RESOLVED', snapshot: { zone_id: 'z3' } },
+      { building_id: 'office_tower_01', status: 'IGNORED', snapshot: { zone_id: 'z3' } },
+    ]);
+    expect(await listActiveFaultKeys()).toEqual([]);
   });
 });

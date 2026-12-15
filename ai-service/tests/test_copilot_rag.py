@@ -131,3 +131,67 @@ class TestCopilotRAGAndMultiTurn:
         assert 0.0 <= summary["hit_rate_at_3"] <= 1.0
         assert 0.0 <= summary["mrr"] <= 1.0
 
+    def test_empty_anomalies_injects_explicit_status_and_prompt_forbids_tool_simulation(self):
+        """When get_anomalies returns [], context still reports empty state so LLM never fabricates JSON."""
+        from src.agent.prompts import SYSTEM_PROMPT
+
+        assert "KHÔNG có cơ chế gọi tool" in SYSTEM_PROMPT
+        assert "TUYỆT ĐỐI KHÔNG xuất ra JSON thô" in SYSTEM_PROMPT
+
+        orch = CopilotOrchestrator()
+        with patch("src.agent.orchestrator.get_anomalies", return_value=[]):
+            tools_called, tool_data, _sources, context_str = orch._resolve_tool_calls("Kiểm tra cảnh báo sự cố")
+
+        assert "get_anomalies" in tools_called
+        assert tool_data["anomalies"] == []
+        assert "Không ghi nhận sự cố bất thường nào" in context_str
+
+    def test_gemini_request_uses_system_instruction_in_sync_and_stream(self):
+        """Gemini calls pass SYSTEM_PROMPT via GenerateContentConfig.system_instruction."""
+        from src.agent.prompts import SYSTEM_PROMPT
+
+        orch = CopilotOrchestrator()
+        orch.gemini_key = "fake-key"
+        orch.openai_key = ""
+
+        mock_client = MagicMock()
+        mock_client.models.generate_content.return_value = MagicMock(text="📌 Tình trạng: Bình thường.")
+
+        with patch("google.genai.Client", return_value=mock_client), \
+             patch("src.agent.orchestrator.get_anomalies", return_value=[]):
+            reply, _tools, _sources, engine = orch.process_chat("Tòa nhà có bất thường gì không?")
+
+        assert engine == "gemini"
+        assert reply == "📌 Tình trạng: Bình thường."
+        call_kwargs = mock_client.models.generate_content.call_args.kwargs
+        assert call_kwargs["config"].system_instruction == SYSTEM_PROMPT
+        assert SYSTEM_PROMPT not in call_kwargs["contents"]
+        assert "Không ghi nhận sự cố bất thường nào" in call_kwargs["contents"]
+
+    @pytest.mark.anyio
+    async def test_gemini_stream_uses_system_instruction(self):
+        """Gemini streaming passes system_instruction via config and emits token/sources/done."""
+        from src.agent.prompts import SYSTEM_PROMPT
+
+        orch = CopilotOrchestrator()
+        orch.gemini_key = "fake-key"
+        orch.openai_key = ""
+
+        mock_client = MagicMock()
+        mock_client.models.generate_content_stream.return_value = [
+            MagicMock(text="📌 Tình trạng: "),
+            MagicMock(text="Ổn định."),
+        ]
+
+        events = []
+        with patch("google.genai.Client", return_value=mock_client), \
+             patch("src.agent.orchestrator.get_anomalies", return_value=[]):
+            async for evt in orch.stream_chat("Kiểm tra sự cố"):
+                events.append(evt)
+
+        call_kwargs = mock_client.models.generate_content_stream.call_args.kwargs
+        assert call_kwargs["config"].system_instruction == SYSTEM_PROMPT
+        assert [e["type"] for e in events] == ["token", "token", "sources", "done"]
+        assert events[-1]["reply"] == "📌 Tình trạng: Ổn định."
+
+

@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 require('dotenv').config({ path: path.resolve(__dirname, '../../.env') });
+const { consumeSpikeForBuilding } = require('./demoScenarios');
 
 // 10 zones matching office_tower_01 seed
 const ZONES = Array.from({ length: 10 }, (_, i) => `z${i + 1}`);
@@ -225,13 +226,24 @@ function generateBatch(row, options = {}, timestamp = new Date().toISOString()) 
 
   const zones = options.zones || ZONES;
   const shares = options.zoneShares || ZONE_MULTIPLIERS;
+  const override = options.anomalyOverride
+    || (options.anomalyZone ? { zoneId: options.anomalyZone, multiplier: 2.5, tempDelta: 8.5, minTempC: null } : null);
+
   const items = zones.map((zoneId, idx) => {
     let kwh = Math.max(0.0001, Number((totalReading * shares[idx] * intervalScale).toFixed(4)));
     let temp = Number((baseTemp + (TEMP_OFFSETS[idx] ?? 0)).toFixed(1));
 
-    if (options.anomalyZone && zoneId === options.anomalyZone) {
-      kwh = Number((kwh * 2.5).toFixed(4));
-      temp = Number((temp + 8.5).toFixed(1));
+    if (override && zoneId === override.zoneId) {
+      const pLoad = Number.isFinite(override.loadProgress) ? override.loadProgress : 1;
+      const pTemp = Number.isFinite(override.tempProgress) ? override.tempProgress : 1;
+      const effMultiplier = 1 + (override.multiplier - 1) * pLoad;
+      kwh = Number((kwh * effMultiplier).toFixed(4));
+      let nextTemp = temp + override.tempDelta * pTemp;
+      if (Number.isFinite(override.minTempC)) {
+        const peakTemp = Math.max(temp + override.tempDelta, override.minTempC);
+        nextTemp = temp + (peakTemp - temp) * pTemp;
+      }
+      temp = Number(nextTemp.toFixed(1));
     }
 
     return {
@@ -322,31 +334,66 @@ function householdShare(zoneId) {
 async function fetchTargets(opts) {
   const res = await fetch(`${opts.gatewayUrl.replace(/\/$/, '')}/api/v1/ingest/targets`, { headers: { 'X-Ingest-Key': opts.apiKey } });
   if (!res.ok) throw new Error(`targets ${res.status}`);
-  return (await res.json()).buildings;
+  return res.json();
 }
 
 // Streams only what the gateway says should have data: re-read every tick so a household added by a manager starts producing
 // readings on the next tick. shortcut: a household added later gets no backfilled history, add per-zone backfill if needed.
+function measureElapsedMs(lastTickMs, nowMs, defaultIntervalMs) {
+  if (lastTickMs !== null && nowMs > lastTickMs && nowMs - lastTickMs <= 300000) {
+    return Math.max(1000, nowMs - lastTickMs);
+  }
+  return defaultIntervalMs;
+}
+
+function scheduleNextTick(tickFn, tickStartMs, intervalMs) {
+  const delay = Math.max(250, intervalMs - (Date.now() - tickStartMs));
+  setTimeout(tickFn, delay);
+}
+
 async function runFleet(opts) {
   const backfilled = new Set();
+  const lastTickByBuilding = new Map();
   let tickCount = 0;
   console.log(`[Simulator] Fleet mode: following buildings and households registered in the gateway (interval: ${opts.intervalMs}ms)`);
 
   const tick = async () => {
+    const tickStartMs = Date.now();
     tickCount++;
     let buildings = [];
-    try { buildings = await fetchTargets(opts); } catch (err) { console.warn(`[Simulator] Could not load targets: ${err.message}`); }
-    const now = new Date();
+    let activeFaults = null;
+    try {
+      const targetPayload = await fetchTargets(opts);
+      buildings = targetPayload.buildings || [];
+      activeFaults = Array.isArray(targetPayload.active_faults) ? targetPayload.active_faults : null;
+    } catch (err) {
+      console.warn(`[Simulator] Could not load targets: ${err.message}`);
+    }
     for (const b of buildings) {
       if (!b.zones.length) continue;
       const residential = b.building_type === 'Residential';
-      const o = { ...opts, fleet: false, buildingId: b.id, timeZone: b.timezone || opts.timeZone,
+      const baseOpts = { ...opts, fleet: false, buildingId: b.id, timeZone: b.timezone || opts.timeZone,
         profile: residential ? 'household' : 'office', zones: b.zones,
         zoneShares: b.zones.map((z) => (residential ? householdShare(z) : ZONE_MULTIPLIERS[ZONES.indexOf(z)] ?? 0.1)) };
-      if (opts.backfillHours > 0 && !backfilled.has(b.id)) { backfilled.add(b.id); await seedBackfill(o); }
-      await sendBatch(generateBatch(sampleTimeAlignedRow(now, o), o, now.toISOString()), o);
+      if (opts.backfillHours > 0 && !backfilled.has(b.id)) { backfilled.add(b.id); await seedBackfill(baseOpts); }
+      const readingDate = new Date();
+      const nowMs = readingDate.getTime();
+      const elapsedMs = measureElapsedMs(lastTickByBuilding.get(b.id) ?? null, nowMs, opts.intervalMs);
+      const spike = opts.spikeFile === false ? null : consumeSpikeForBuilding(b.id, b.zones, opts.spikeFile || null, activeFaults);
+      if (spike) {
+        const pLoad = Number.isFinite(spike.loadProgress) ? spike.loadProgress : 1;
+        const pTemp = Number.isFinite(spike.tempProgress) ? spike.tempProgress : 1;
+        const effMult = (1 + (spike.multiplier - 1) * pLoad).toFixed(2);
+        console.log(
+          `[Simulator] Fault (${spike.scenario}, ${spike.phase || 'active'}) on ${b.id}/${spike.zoneId}: ` +
+          `${effMult}x kWh, temp=${Math.round(pTemp * 100)}%`
+        );
+      }
+      const tickOpts = { ...baseOpts, intervalMs: elapsedMs, ...(spike ? { anomalyOverride: spike } : {}) };
+      await sendBatch(generateBatch(sampleTimeAlignedRow(readingDate, tickOpts), tickOpts, readingDate.toISOString()), tickOpts);
+      lastTickByBuilding.set(b.id, nowMs);
     }
-    if (!opts.once && tickCount < opts.maxTicks) setTimeout(tick, opts.intervalMs);
+    if (!opts.once && tickCount < opts.maxTicks) scheduleNextTick(tick, tickStartMs, opts.intervalMs);
   };
   await tick();
 }
@@ -356,6 +403,7 @@ async function runSimulator(options = {}) {
   if (!opts.apiKey) throw new Error('INGEST_API_KEY or --api-key is required.');
   const csvIndex = opts.profile === 'csv' ? indexCsvByDayHour(loadDataRows()) : null;
   let tickCount = 0;
+  let lastTickMs = null;
 
   // Started alongside the gateway by `npm run dev`: wait until it accepts connections (any HTTP status counts).
   if (opts.waitForGateway) {
@@ -378,16 +426,27 @@ async function runSimulator(options = {}) {
   }
 
   const tick = async () => {
+    const tickStartMs = Date.now();
     tickCount++;
     const now = new Date();
-    const row = sampleTimeAlignedRow(now, opts, csvIndex);
-    const batch = generateBatch(row, opts, now.toISOString());
-    await sendBatch(batch, opts);
+    const nowMs = now.getTime();
+    const elapsedMs = measureElapsedMs(lastTickMs, nowMs, opts.intervalMs);
+    const spike = (!opts.anomalyZone && opts.spikeFile !== false)
+      ? consumeSpikeForBuilding(opts.buildingId, opts.zones || ZONES, opts.spikeFile || null)
+      : null;
+    if (spike) {
+      console.log(`[Simulator] Triggering demo spike (${spike.scenario}) on ${opts.buildingId}/${spike.zoneId}: ${spike.multiplier}x kWh, +${spike.tempDelta}°C`);
+    }
+    const tickOpts = { ...opts, intervalMs: elapsedMs, ...(spike ? { anomalyOverride: spike } : {}) };
+    const row = sampleTimeAlignedRow(now, tickOpts, csvIndex);
+    const batch = generateBatch(row, tickOpts, now.toISOString());
+    await sendBatch(batch, tickOpts);
+    lastTickMs = nowMs;
 
     if (opts.once || tickCount >= opts.maxTicks) {
       return;
     }
-    setTimeout(tick, opts.intervalMs);
+    scheduleNextTick(tick, tickStartMs, opts.intervalMs);
   };
 
   await tick();
@@ -409,6 +468,7 @@ module.exports = {
   generateBatch,
   sendBatch,
   seedBackfill,
+  measureElapsedMs,
   runSimulator,
   runFleet,
   parseArgs,

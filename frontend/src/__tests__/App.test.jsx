@@ -15,6 +15,8 @@ vi.mock('../services/api', () => ({
   fetchMLOpsStatus: vi.fn(),
   triggerMLOpsRetrain: vi.fn(),
   fetchWhatIf: vi.fn(),
+  updateAnomalyStatus: vi.fn(),
+  notifyAnomaly: vi.fn(),
 }));
 
 // Mock recharts ResponsiveContainer to avoid jsdom layout warning
@@ -290,6 +292,13 @@ describe('App - Story 1.7 Copilot & Anomaly Context Integration', () => {
       expect(screen.getByText('Phòng 101')).toBeInTheDocument();
     });
 
+    // Switch away and back to FloorPlan: must keep preloaded zones without refetching or showing loading overlay
+    fireEvent.click(document.getElementById('tab-dashboard'));
+    fireEvent.click(floorplanTab);
+    expect(screen.getByText('Phòng 101')).toBeInTheDocument();
+    expect(screen.queryByText('Đang tải sơ đồ mặt bằng...')).not.toBeInTheDocument();
+    expect(api.fetchZones).toHaveBeenCalledTimes(1);
+
     // Click on zone 101 to open modal
     const roomElements = screen.getAllByRole('button');
     const z1Room = roomElements.find((el) => el.getAttribute('aria-label')?.includes('Phòng 101'));
@@ -416,5 +425,52 @@ describe('App - Story 4.12 MLOps tab gating', () => {
     fireEvent.click(document.getElementById('tab-whatif'));
     expect(await screen.findByRole('heading', { name: 'Mô phỏng tiết kiệm HVAC' })).toBeInTheDocument();
     await waitFor(() => expect(api.fetchWhatIf).toHaveBeenCalled());
+  });
+
+  it('shows persistent urgent red banner for OPEN anomalies and clears it when admin resolves the incident', async () => {
+    api.fetchAnomalies.mockResolvedValue([
+      {
+        id: 'ANOM-LIVE-999',
+        timestamp: '2026-12-15T15:00:00Z',
+        severity: 'Critical',
+        status: 'OPEN',
+        subsystem: 'Khu vực z3 (Live)',
+        zone_id: 'z3',
+        delta_kwh: 60.5,
+        outdoor_temp_c: 50.0,
+        estimated_waste_vnd: 187550,
+        description: 'Nghi ngờ chập điện / nguy cơ cháy tại Khu vực z3',
+        status_history: [],
+      },
+    ]);
+    api.updateAnomalyStatus.mockResolvedValue({
+      id: 'ANOM-LIVE-999',
+      previous_status: 'OPEN',
+      current_status: 'RESOLVED',
+      status_history: [{ previous_status: 'OPEN', status: 'RESOLVED', note: 'Đã xử lý' }],
+      notifications: { message: 'Đã gửi thông báo tới 1 người liên quan.' },
+    });
+
+    render(<App user={{ name: 'Admin', role: 'ADMIN', staff: [] }} />);
+
+    const banner = await screen.findByTestId('urgent-anomaly-banner');
+    expect(banner).toHaveTextContent('CẢNH BÁO KHẨN');
+    expect(banner).toHaveTextContent('Khu vực z3');
+
+    fireEvent.click(screen.getByRole('button', { name: /Xử lý ngay/i }));
+    expect(await screen.findByRole('heading', { name: 'Khu vực z3 (Live)' })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Ngắt CB khẩn cấp/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Đã khắc phục/i }));
+
+    await waitFor(() => {
+      expect(api.updateAnomalyStatus).toHaveBeenCalledWith('ANOM-LIVE-999', expect.objectContaining({
+        status: 'RESOLVED',
+        notify: true,
+      }));
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId('urgent-anomaly-banner')).not.toBeInTheDocument();
+    });
   });
 });

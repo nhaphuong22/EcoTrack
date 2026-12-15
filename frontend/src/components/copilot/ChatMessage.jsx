@@ -34,8 +34,15 @@ const markdownComponents = {
   ul: ({ children }) => <ul className="mb-2 list-inside list-disc space-y-1 text-xs">{children}</ul>,
   ol: ({ children }) => <ol className="mb-2 list-inside list-decimal space-y-1 text-xs">{children}</ol>,
   li: ({ children }) => <li className="text-xs">{children}</li>,
+  pre: ({ children }) => (
+    <pre className="my-2 max-w-full overflow-x-auto rounded-lg border border-line bg-sunken p-3 font-mono text-[12px] leading-relaxed text-ink [&_code]:rounded-none [&_code]:bg-transparent [&_code]:p-0 [&_code]:text-inherit">
+      {children}
+    </pre>
+  ),
   code: ({ children }) => (
-    <code className="rounded bg-sunken px-1 py-0.5 font-mono text-[12px] text-shell">{children}</code>
+    <code className="rounded bg-sunken px-1 py-0.5 font-mono text-[12px] text-shell [overflow-wrap:anywhere]">
+      {children}
+    </code>
   ),
   table: ({ children }) => (
     <div className="my-2 overflow-x-auto">
@@ -49,7 +56,7 @@ const markdownComponents = {
 export default function ChatMessage({ message }) {
   const isUser = message.role === 'user';
   return (
-    <div className={`flex flex-col gap-1.5 ${isUser ? 'items-end' : 'items-start'}`}>
+    <div className={`flex min-w-0 flex-col gap-1.5 ${isUser ? 'items-end' : 'items-start'}`}>
       <span className="text-[11px] font-semibold text-muted">{isUser ? 'Bạn' : 'Copilot'}</span>
 
       {!isUser && message.tools_used?.length > 0 && (
@@ -59,7 +66,7 @@ export default function ChatMessage({ message }) {
       )}
 
       <div
-        className={`max-w-[88%] rounded-md px-3.5 py-2.5 text-sm leading-relaxed ${
+        className={`min-w-0 max-w-[88%] break-words rounded-md px-3.5 py-2.5 text-sm leading-relaxed ${
           isUser
             ? 'bg-shell text-white'
             : 'border border-line bg-panel text-ink'

@@ -468,6 +468,9 @@ export default function AccountPortal() {
   const ownerHouseholds = user.households?.filter((household) => household.role === 'OWNER') || [];
 
   const anomalyCount = data?.anomalies?.length ?? 0;
+  const openPortalAnomalies = (data?.anomalies || []).filter((a) =>
+    ['OPEN', 'ACKNOWLEDGED'].includes(String(a?.status || 'OPEN').toUpperCase())
+  );
   const visibleAnomalies = showAllAnomalies
     ? data?.anomalies || []
     : (data?.anomalies || []).slice(0, 6);
@@ -646,6 +649,39 @@ export default function AccountPortal() {
 
           {contexts.length > 0 && (
             <>
+              {openPortalAnomalies.length > 0 && (
+                <div
+                  role="alert"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border-2 border-crit bg-crit-bg px-4 py-3.5 text-crit shadow-[0_8px_20px_-10px_rgba(185,34,44,0.4)]"
+                >
+                  <div className="flex min-w-0 items-start gap-3">
+                    <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-crit text-white">
+                      <AlertTriangle size={17} className="animate-pulse" aria-hidden="true" />
+                    </span>
+                    <div className="min-w-0">
+                      <p className="text-sm font-bold">
+                        CẢNH BÁO AN TOÀN ĐIỆN: {openPortalAnomalies.length} sự cố chưa được xử lý
+                      </p>
+                      <p className="mt-0.5 text-xs text-ink-2">
+                        {openPortalAnomalies[0].description ||
+                          openPortalAnomalies[0].suggested_action ||
+                          `Khu vực ${openPortalAnomalies[0].subsystem || 'điện năng'} đang vượt ngưỡng an toàn — vui lòng kiểm tra ngay.`}
+                      </p>
+                    </div>
+                  </div>
+                  {user.role && (
+                    <button
+                      type="button"
+                      onClick={() => navigateTo('/dashboard')}
+                      className="btn btn-sm shrink-0 bg-crit text-white hover:opacity-90"
+                    >
+                      <span>Mở Dashboard xử lý</span>
+                      <ArrowRight size={13} aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+              )}
+
               {context && (
                 <section
                   id="portal-summary"
@@ -845,13 +881,22 @@ export default function AccountPortal() {
                                 return (
                                   <div
                                     key={anom.id}
-                                    className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 text-sm hover:bg-sunken/50"
+                                    className={`flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 text-sm ${
+                                      String(anom.status || 'OPEN').toUpperCase() === 'OPEN'
+                                        ? 'bg-crit-bg/35 hover:bg-crit-bg/55'
+                                        : 'hover:bg-sunken/50'
+                                    }`}
                                   >
-                                    <div className="flex min-w-0 items-center gap-2.5">
-                                      <span className={`chip shrink-0 ${sev.chip}`}>{sev.label}</span>
-                                      <span className="truncate font-medium text-ink">
-                                        {anom.subsystem || anom.suggested_action || 'Cảnh báo tải cao'}
-                                      </span>
+                                    <div className="min-w-0 space-y-0.5">
+                                      <div className="flex flex-wrap items-center gap-2">
+                                        <span className={`chip shrink-0 ${sev.chip}`}>{sev.label}</span>
+                                        <span className="truncate font-medium text-ink">
+                                          {anom.subsystem || anom.suggested_action || 'Cảnh báo tải cao'}
+                                        </span>
+                                      </div>
+                                      {anom.description && (
+                                        <p className="truncate text-xs text-muted">{anom.description}</p>
+                                      )}
                                     </div>
                                     <div className="flex items-center gap-3">
                                       <span className="num text-xs text-muted">

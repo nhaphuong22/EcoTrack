@@ -114,4 +114,92 @@ async function sendInvitationEmail(payload) {
   }
 }
 
-module.exports = { sendInvitationEmail, invitationTemplate, inviteUrl, isConfigured, useTransport, resetTransport };
+function anomalyAlertTemplate({ anomaly, recipientName, recipientRoleLabel, operatorNote }) {
+  const sev = String(anomaly.severity || 'CRITICAL').toUpperCase();
+  const sevLabel = sev === 'CRITICAL' ? 'NGHIÊM TRỌNG' : sev === 'MEDIUM' ? 'CẢNH BÁO TRUNG BÌNH' : 'THÔNG BÁO';
+  const place = anomaly.subsystem || anomaly.building_id || 'Hệ thống EcoTrack';
+  const timeText = formatDeadline(anomaly.timestamp || new Date());
+  const dashboardUrl = (process.env.APP_FRONTEND_URL || 'http://localhost:3000').split(',')[0].trim();
+  const subject = `[EcoTrack - ${sevLabel}] Sự cố năng lượng tại ${place}`;
+  const detailText = anomaly.description || 'Phát hiện mức tiêu thụ điện hoặc nhiệt độ vượt ngưỡng an toàn.';
+  const actionText = operatorNote || anomaly.suggested_action || 'Vui lòng kiểm tra hiện trường và xác nhận xử lý trên hệ thống.';
+
+  const text = [
+    `Xin chào ${recipientName || recipientRoleLabel || 'Quản lý'},`,
+    '',
+    `EcoTrack vừa phát hiện sự cố mức ${sevLabel} tại ${place} lúc ${timeText}.`,
+    `- Mô tả: ${detailText}`,
+    anomaly.delta_kwh != null ? `- Mức vượt ngưỡng: +${Number(anomaly.delta_kwh).toFixed(2)} kWh` : null,
+    anomaly.outdoor_temp_c != null ? `- Nhiệt độ ghi nhận: ${anomaly.outdoor_temp_c}°C` : null,
+    anomaly.estimated_waste_vnd != null ? `- Lãng phí ước tính: ${Number(anomaly.estimated_waste_vnd).toLocaleString('vi-VN')} VNĐ/giờ` : null,
+    `- Phương án / Khuyến nghị: ${actionText}`,
+    '',
+    `Truy cập ngay bảng điều khiển để xử lý: ${dashboardUrl}`,
+  ].filter((line) => line !== null).join('\n');
+
+  const html = `<!doctype html><html lang="vi"><body style="margin:0;background:#f7f2f2;padding:24px;font-family:Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:#16211d">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td align="center">
+    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:560px;background:#ffffff;border:2px solid #b9222c;border-radius:12px">
+      <tr><td style="background:#b9222c;color:#ffffff;padding:18px 24px;border-radius:10px 10px 0 0">
+        <p style="margin:0;font-size:12px;letter-spacing:.08em;text-transform:uppercase;opacity:.9">EcoTrack Cảnh Báo Khẩn</p>
+        <h1 style="margin:6px 0 0;font-size:18px;line-height:1.35">[${escape(sevLabel)}] ${escape(place)}</h1>
+      </td></tr>
+      <tr><td style="padding:20px 24px;font-size:14px;line-height:1.6">
+        <p style="margin:0 0 12px">Xin chào <strong>${escape(recipientName || recipientRoleLabel || 'Quản lý')}</strong>,</p>
+        <p style="margin:0 0 12px">${escape(detailText)}</p>
+        <ul style="margin:0 0 16px;padding-left:18px;color:#334642">
+          <li><strong>Thời điểm:</strong> ${escape(timeText)}</li>
+          ${anomaly.delta_kwh != null ? `<li><strong>Vượt ngưỡng:</strong> +${escape(Number(anomaly.delta_kwh).toFixed(2))} kWh</li>` : ''}
+          ${anomaly.outdoor_temp_c != null ? `<li><strong>Nhiệt độ:</strong> ${escape(anomaly.outdoor_temp_c)}°C</li>` : ''}
+          ${anomaly.estimated_waste_vnd != null ? `<li><strong>Lãng phí ước tính:</strong> ${escape(Number(anomaly.estimated_waste_vnd).toLocaleString('vi-VN'))} VNĐ/giờ</li>` : ''}
+        </ul>
+        <p style="margin:0 0 18px;padding:12px;background:#fef2d6;border-radius:8px;color:#8f5400"><strong>Phương án xử lý:</strong> ${escape(actionText)}</p>
+        <p style="margin:0"><a href="${escape(dashboardUrl)}" style="display:inline-block;background:#b9222c;color:#ffffff;text-decoration:none;padding:11px 20px;border-radius:8px;font-weight:600">Mở EcoTrack xử lý ngay</a></p>
+      </td></tr>
+    </table>
+  </td></tr></table></body></html>`;
+
+  return { subject, text, html };
+}
+
+function isLocalDemoEmail(email) {
+  return /\.(local|test|invalid)$/i.test(String(email || '').trim());
+}
+
+async function sendAnomalyAlertEmail(payload) {
+  const { to } = payload;
+  const content = anomalyAlertTemplate(payload);
+  if (isLocalDemoEmail(to)) {
+    console.warn(`[alert] Đã ghi nhận cảnh báo nội bộ cho ${to} (domain demo .local): ${content.subject}`);
+    return { sent: false, reason: 'local_demo_recipient', to };
+  }
+  if (!isConfigured()) {
+    console.warn(`[alert] SMTP chưa cấu hình, bỏ qua gửi email tới ${to}: ${content.subject}`);
+    return { sent: false, reason: 'smtp_not_configured', to };
+  }
+  try {
+    await transport().sendMail({
+      from: process.env.SMTP_FROM,
+      to,
+      replyTo: process.env.SMTP_REPLY_TO || undefined,
+      subject: content.subject,
+      text: content.text,
+      html: content.html,
+    });
+    return { sent: true, to };
+  } catch (error) {
+    console.error(`[alert] Gửi cảnh báo tới ${to} thất bại: ${error.message}`);
+    return { sent: false, reason: 'send_failed', detail: String(error.message || error).slice(0, 200), to };
+  }
+}
+
+module.exports = {
+  sendInvitationEmail,
+  invitationTemplate,
+  sendAnomalyAlertEmail,
+  anomalyAlertTemplate,
+  inviteUrl,
+  isConfigured,
+  useTransport,
+  resetTransport,
+};

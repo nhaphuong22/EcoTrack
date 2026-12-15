@@ -95,8 +95,9 @@ class CopilotOrchestrator:
 
         # 1. Anomaly diagnosis
         is_anomaly_query = any(
-            w in msg_lower for w in ["bất thường", "sự cố", "anomaly", "anomalies", "lỗi", "chẩn đoán", "nguyên nhân"]
-        ) or (is_follow_up and any(w in prior_context for w in ["bất thường", "sự cố", "anomaly", "chẩn đoán"]))
+            w in msg_lower
+            for w in ["bất thường", "sự cố", "cảnh báo", "quá tải", "vấn đề", "anomaly", "anomalies", "lỗi", "chẩn đoán", "nguyên nhân"]
+        ) or (is_follow_up and any(w in prior_context for w in ["bất thường", "sự cố", "cảnh báo", "anomaly", "chẩn đoán"]))
 
         if is_anomaly_query:
             try:
@@ -118,14 +119,15 @@ class CopilotOrchestrator:
                 logger.warning(f"[Copilot] Tool query_forecast_summary failed: {err}")
 
         # 3. Cost calculation
-        if any(w in msg_lower for w in ["chi phí", "tiền", "lãng phí", "cost", "vnd", "usd", "tiền điện"]):
+        is_cost_query = any(w in msg_lower for w in ["chi phí", "tiền", "lãng phí", "cost", "vnd", "usd", "tiền điện"])
+        if is_cost_query:
             tools_called.append("calculate_waste_cost")
 
         # 4. Metrics overview
         is_metrics_query = any(
             w in msg_lower for w in ["tổng quan", "tiêu thụ", "kwh", "chỉ số", "metrics", "bao nhiêu điện"]
         )
-        if is_metrics_query and not is_anomaly_query and not is_forecast_query:
+        if (is_metrics_query or is_cost_query) and not is_anomaly_query and not is_forecast_query:
             try:
                 tool_data["metrics"] = query_metrics()
                 tools_called.append("query_metrics")
@@ -186,14 +188,17 @@ class CopilotOrchestrator:
             except Exception as err:
                 logger.warning(f"[Copilot] Knowledge base / vector store unavailable, skipping RAG: {err}")
 
-        # Build context string
+        # Build context string (include explicit empty results so the LLM never fabricates tool output)
         context_parts = []
-        if tool_data["metrics"]:
-            context_parts.append(f"[Dữ liệu Tool query_metrics]: {json.dumps(tool_data['metrics'], ensure_ascii=False)}")
-        if tool_data["anomalies"]:
-            context_parts.append(f"[Dữ liệu Tool get_anomalies]: {json.dumps(tool_data['anomalies'], ensure_ascii=False)}")
-        if tool_data["forecast"]:
-            context_parts.append(f"[Dữ liệu Tool query_forecast_summary]: {json.dumps(tool_data['forecast'], ensure_ascii=False)}")
+        if tool_data["metrics"] is not None:
+            context_parts.append(f"[Dữ liệu hệ thống — chỉ số năng lượng]: {json.dumps(tool_data['metrics'], ensure_ascii=False)}")
+        if "get_anomalies" in tools_called:
+            if tool_data["anomalies"]:
+                context_parts.append(f"[Dữ liệu hệ thống — sự cố bất thường]: {json.dumps(tool_data['anomalies'], ensure_ascii=False)}")
+            else:
+                context_parts.append("[Dữ liệu hệ thống — sự cố bất thường]: Không ghi nhận sự cố bất thường nào.")
+        if tool_data["forecast"] is not None:
+            context_parts.append(f"[Dữ liệu hệ thống — dự báo 24h]: {json.dumps(tool_data['forecast'], ensure_ascii=False)}")
         if tool_data["what_if"] and "error" in tool_data["what_if"]:
             context_parts.append(f"[Dữ liệu hệ thống — mô phỏng what-if 24h]: Không mô phỏng được. {tool_data['what_if']['error']}")
         elif tool_data["what_if"] is not None:
@@ -204,6 +209,43 @@ class CopilotOrchestrator:
 
         context_str = "\n".join(context_parts)
         return tools_called, tool_data, sources, context_str
+
+    @staticmethod
+    def _build_gemini_request(
+        user_message: str, recent_history: List[Dict[str, Any]], context_str: str
+    ) -> Tuple[str, Any]:
+        from google.genai import types
+
+        parts = []
+        if recent_history:
+            lines = [f"{turn.get('role', 'user')}: {turn.get('content', '')}" for turn in recent_history]
+            parts.append("[Lịch sử hội thoại trước đó]:\n" + "\n".join(lines))
+        if context_str:
+            parts.append(f"[Dữ liệu hệ thống thực tế]:\n{context_str}")
+        else:
+            parts.append("[Dữ liệu hệ thống thực tế]: Không có dữ liệu đo đính kèm cho câu hỏi này.")
+        parts.append(f"Người dùng: {user_message}")
+
+        contents = "\n\n".join(parts)
+        config = types.GenerateContentConfig(
+            system_instruction=SYSTEM_PROMPT,
+            temperature=0.2,
+        )
+        return contents, config
+
+    @staticmethod
+    def _build_openai_messages(
+        user_message: str, recent_history: List[Dict[str, Any]], context_str: str
+    ) -> List[Dict[str, str]]:
+        messages: List[Dict[str, str]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+        if context_str:
+            messages.append({"role": "system", "content": f"[Dữ liệu hệ thống thực tế]:\n{context_str}"})
+        for turn in recent_history:
+            role = turn.get("role", "user")
+            if role in ("user", "assistant"):
+                messages.append({"role": role, "content": turn.get("content", "")})
+        messages.append({"role": "user", "content": user_message})
+        return messages
 
     def process_chat(
         self, user_message: str, history: List[Dict[str, Any]] = None
@@ -226,17 +268,11 @@ class CopilotOrchestrator:
             try:
                 from google import genai
                 client = genai.Client(api_key=self.gemini_key)
-
-                # Build prompt with history
-                history_text = ""
-                if recent_history:
-                    lines = [f"{turn.get('role', 'user')}: {turn.get('content', '')}" for turn in recent_history]
-                    history_text = "\n[Lịch sử hội thoại trước đó]:\n" + "\n".join(lines) + "\n"
-
-                prompt = f"{SYSTEM_PROMPT}\n{history_text}\n{context_str}\n\nNgười dùng: {user_message}"
+                contents, config = self._build_gemini_request(user_message, recent_history, context_str)
                 response = client.models.generate_content(
                     model=gemini_model,
-                    contents=prompt
+                    contents=contents,
+                    config=config,
                 )
                 if response and response.text:
                     reply = response.text
@@ -248,21 +284,10 @@ class CopilotOrchestrator:
             try:
                 from openai import OpenAI
                 client = OpenAI(api_key=self.openai_key)
-
-                messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-                if context_str:
-                    messages.append({"role": "system", "content": f"[Dữ liệu bối cảnh hệ thống]:\n{context_str}"})
-
-                for turn in recent_history:
-                    role = turn.get("role", "user")
-                    if role in ("user", "assistant"):
-                        messages.append({"role": role, "content": turn.get("content", "")})
-
-                messages.append({"role": "user", "content": user_message})
-
+                messages = self._build_openai_messages(user_message, recent_history, context_str)
                 response = client.chat.completions.create(
                     model=openai_model,
-                    messages=messages
+                    messages=messages,
                 )
                 if response.choices:
                     reply = response.choices[0].message.content
@@ -318,17 +343,12 @@ class CopilotOrchestrator:
             try:
                 from google import genai
                 client = genai.Client(api_key=self.gemini_key)
-
-                history_text = ""
-                if recent_history:
-                    lines = [f"{turn.get('role', 'user')}: {turn.get('content', '')}" for turn in recent_history]
-                    history_text = "\n[Lịch sử hội thoại trước đó]:\n" + "\n".join(lines) + "\n"
-
-                prompt = f"{SYSTEM_PROMPT}\n{history_text}\n{context_str}\n\nNgười dùng: {user_message}"
+                contents, config = self._build_gemini_request(user_message, recent_history, context_str)
 
                 response_stream = client.models.generate_content_stream(
                     model=gemini_model,
-                    contents=prompt
+                    contents=contents,
+                    config=config,
                 )
                 engine = "gemini"
                 for chunk in response_stream:
@@ -347,21 +367,12 @@ class CopilotOrchestrator:
             try:
                 from openai import OpenAI
                 client = OpenAI(api_key=self.openai_key)
-
-                messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-                if context_str:
-                    messages.append({"role": "system", "content": f"[Dữ liệu bối cảnh]:\n{context_str}"})
-
-                for turn in recent_history:
-                    role = turn.get("role", "user")
-                    if role in ("user", "assistant"):
-                        messages.append({"role": role, "content": turn.get("content", "")})
-                messages.append({"role": "user", "content": user_message})
+                messages = self._build_openai_messages(user_message, recent_history, context_str)
 
                 response_stream = client.chat.completions.create(
                     model=openai_model,
                     messages=messages,
-                    stream=True
+                    stream=True,
                 )
                 engine = "openai"
                 for chunk in response_stream:

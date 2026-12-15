@@ -3,22 +3,24 @@ import { API_BASE_URL } from '../services/api';
 
 const EMPTY_ZONES = [];
 
-export function useLiveReadings(buildingId = 'office_tower_01', initialZones = EMPTY_ZONES) {
+export function useLiveReadings(buildingId = 'office_tower_01', initialZones = EMPTY_ZONES, enabled = true) {
   const [zones, setZones] = useState(initialZones);
   const [isConnected, setIsConnected] = useState(false);
   const [retryAttempt, setRetryAttempt] = useState(0);
   const buildingRef = useRef(buildingId);
 
   useEffect(() => {
+    if (!enabled) return;
     buildingRef.current = buildingId;
     setZones((previous) => initialZones.filter((z) => z.building_id === buildingId).map((zone) => {
       const current = previous.find((z) => z.id === zone.id && z.building_id === buildingId);
       return Date.parse(current?.latest_reading?.timestamp) > Date.parse(zone.latest_reading?.timestamp)
         ? { ...zone, latest_reading: current.latest_reading } : zone;
     }));
-  }, [buildingId, initialZones]);
+  }, [buildingId, initialZones, enabled]);
 
   useEffect(() => {
+    if (!enabled) return undefined;
     let disposed = false;
     let eventSource;
     let timer;
@@ -51,6 +53,7 @@ export function useLiveReadings(buildingId = 'office_tower_01', initialZones = E
             return { ...zone, latest_reading: {
               timestamp: reading.timestamp,
               meter_reading_kwh: reading.meter_reading_kwh,
+              ...(Number.isFinite(reading.interval_seconds) ? { interval_seconds: reading.interval_seconds } : {}),
               outdoor_temperature_c: reading.outdoor_temperature_c,
               relative_humidity_pct: reading.relative_humidity_pct,
             } };
@@ -75,7 +78,7 @@ export function useLiveReadings(buildingId = 'office_tower_01', initialZones = E
       clearTimeout(timer);
       eventSource?.close();
     };
-  }, [buildingId]);
+  }, [buildingId, enabled]);
 
   return { zones, isConnected, retryAttempt, setZones };
 }

@@ -123,3 +123,65 @@ def test_live_anomaly_scoring_detects_2_5x_spike_and_ignores_normal_tick(monkeyp
     assert ev["actual_kwh"] == 45.0
     assert ev["delta_kwh"] > 20.0
     assert ev["estimated_waste_vnd"] > 0
+
+
+def test_live_anomaly_scoring_classifies_leak_fire_and_thermal_scenarios(monkeypatch):
+    monkeypatch.setenv("INTERNAL_API_KEY", "live-test-token")
+    monkeypatch.setenv("ECOTRACK_DISABLE_MLFLOW", "1")
+
+    base_item = {
+        "building_id": "office_tower_01",
+        "meter_id": "meter-z",
+        "timestamp": "2026-12-16T07:00:00Z",
+        "interval_seconds": 3.0,
+        "recent_meter_hourly_kwhs": [25.0] * 5,
+        "recent_building_hourly_kwhs": [280.0] * 24,
+    }
+
+    with TestClient(app) as client:
+        resp = client.post(
+            "/internal/anomalies/score",
+            headers=_auth_headers(),
+            json={
+                "items": [
+                    {
+                        **base_item,
+                        "zone_id": "z1",
+                        "meter_reading_kwh": (25.0 * 1.75) * (3.0 / 3600.0),
+                        "outdoor_temperature_c": 29.0,
+                        "expected_temperature_c": 29.0,
+                    },
+                    {
+                        **base_item,
+                        "zone_id": "z2",
+                        "meter_reading_kwh": (25.0 * 4.2) * (3.0 / 3600.0),
+                        "outdoor_temperature_c": 50.0,
+                        "expected_temperature_c": 29.0,
+                    },
+                    {
+                        **base_item,
+                        "zone_id": "z4",
+                        "meter_reading_kwh": (25.0 * 1.1) * (3.0 / 3600.0),
+                        "outdoor_temperature_c": 43.0,
+                        "expected_temperature_c": 26.0,
+                    },
+                    {
+                        **base_item,
+                        "zone_id": "z5",
+                        "meter_reading_kwh": 25.0 * (3.0 / 3600.0),
+                        "outdoor_temperature_c": 33.5,
+                        "expected_temperature_c": 33.0,
+                    },
+                ]
+            },
+        )
+
+    assert resp.status_code == 200
+    by_zone = {ev["zone_id"]: ev for ev in resp.json()}
+    assert set(by_zone.keys()) == {"z1", "z2", "z4"}
+    assert by_zone["z1"]["severity"] == "MEDIUM"
+    assert "rò rỉ điện" in by_zone["z1"]["description"].lower()
+    assert by_zone["z2"]["severity"] == "CRITICAL"
+    assert "chập điện" in by_zone["z2"]["description"].lower()
+    assert by_zone["z4"]["severity"] == "CRITICAL"
+    assert "quá nhiệt" in by_zone["z4"]["description"].lower()
