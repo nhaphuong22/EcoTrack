@@ -16,8 +16,15 @@ const mockPrisma = {
   anomalyEvent: {
     findUnique: vi.fn(),
     updateMany: vi.fn(),
+    update: vi.fn(),
     findMany: vi.fn(),
     upsert: vi.fn(),
+  },
+  buildingStaff: {
+    findMany: vi.fn(),
+  },
+  zone: {
+    findFirst: vi.fn(),
   },
 };
 
@@ -30,6 +37,11 @@ describe('Anomaly Lifecycle Endpoints in Express Backend', () => {
   beforeEach(() => {
     mockPrisma.anomalyEvent.findUnique.mockResolvedValue(mockAnomaly);
     mockPrisma.anomalyEvent.findMany.mockResolvedValue([mockAnomaly]);
+    mockPrisma.anomalyEvent.update.mockImplementation(async ({ data }) => ({ ...mockAnomaly, ...data }));
+    mockPrisma.buildingStaff.findMany.mockResolvedValue([
+      { role: 'MANAGER', user: { name: 'Demo Manager', email: 'manager@ecotrack.local' } },
+    ]);
+    mockPrisma.zone.findFirst.mockResolvedValue(null);
   });
 
   describe('PATCH /api/v1/anomalies/:id/status', () => {
@@ -72,6 +84,28 @@ describe('Anomaly Lifecycle Endpoints in Express Backend', () => {
       expect(res.status).toBe(404);
       expect(res.body.detail).toContain('not found');
     });
+
+    it('should return 409 when re-submitting ACKNOWLEDGED on an already acknowledged incident', async () => {
+      mockPrisma.anomalyEvent.updateMany.mockClear();
+      mockPrisma.anomalyEvent.findUnique.mockResolvedValue({ ...mockAnomaly, status: 'ACKNOWLEDGED' });
+
+      const res = await request(app)
+        .patch('/api/v1/anomalies/ANOM-1234/status')
+        .send({ status: 'ACKNOWLEDGED', note: 'Double click test' });
+
+      expect(res.status).toBe(409);
+      expect(mockPrisma.anomalyEvent.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('should return 409 when mutating an already RESOLVED incident', async () => {
+      mockPrisma.anomalyEvent.findUnique.mockResolvedValue({ ...mockAnomaly, status: 'RESOLVED' });
+
+      const res = await request(app)
+        .patch('/api/v1/anomalies/ANOM-1234/status')
+        .send({ status: 'ACKNOWLEDGED' });
+
+      expect(res.status).toBe(409);
+    });
   });
 
   describe('GET /api/v1/anomalies/events', () => {
@@ -82,6 +116,20 @@ describe('Anomaly Lifecycle Endpoints in Express Backend', () => {
       expect(res.body.length).toBeGreaterThan(0);
       expect(res.body[0].id).toMatch(/^ANOM-/);
       expect(res.body[0].severity).toBeDefined();
+    });
+  });
+
+  describe('POST /api/v1/anomalies/:id/notify', () => {
+    it('records manager notification and appends notification entry to status_history', async () => {
+      const res = await request(app)
+        .post('/api/v1/anomalies/ANOM-1234/notify')
+        .send({ note: 'Kiểm tra gấp CB tầng 1' });
+
+      expect(res.status).toBe(200);
+      expect(res.body.id).toBe('ANOM-1234');
+      expect(res.body.recipients).toHaveLength(1);
+      expect(res.body.recipients[0].email).toBe('manager@ecotrack.local');
+      expect(res.body.status_history.at(-1).type).toBe('notification');
     });
   });
 });

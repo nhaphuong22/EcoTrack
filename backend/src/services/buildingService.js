@@ -227,7 +227,7 @@ async function listZonesWithLatest(buildingId) {
         include: {
           meter_readings: {
             orderBy: { timestamp: 'desc' },
-            take: 1,
+            take: 2,
           },
         },
         orderBy: { id: 'asc' },
@@ -240,6 +240,12 @@ async function listZonesWithLatest(buildingId) {
           total: zones.length,
           zones: zones.map((z) => {
             const latest = z.meter_readings && z.meter_readings.length > 0 ? z.meter_readings[0] : null;
+            const previous = z.meter_readings && z.meter_readings.length > 1 ? z.meter_readings[1] : null;
+            let intervalSeconds = null;
+            if (latest?.timestamp instanceof Date && previous?.timestamp instanceof Date) {
+              const dt = (latest.timestamp.getTime() - previous.timestamp.getTime()) / 1000;
+              if (dt >= 1 && dt <= 60) intervalSeconds = Number(dt.toFixed(3));
+            }
             const reading = latest || z.latest_reading || null;
             return {
               id: z.id,
@@ -251,6 +257,7 @@ async function listZonesWithLatest(buildingId) {
                 ? {
                     timestamp: reading.timestamp instanceof Date ? reading.timestamp.toISOString() : reading.timestamp,
                     meter_reading_kwh: reading.meter_reading_kwh,
+                    ...(intervalSeconds !== null ? { interval_seconds: intervalSeconds } : {}),
                     outdoor_temperature_c: reading.outdoor_temperature_c ?? null,
                     relative_humidity_pct: reading.relative_humidity_pct ?? null,
                   }

@@ -136,3 +136,17 @@ export const fetchMonthlyReport = (month, buildingId = 'office_tower_01') =>
 /** POST /api/v1/forecast/whatif */
 export const fetchWhatIf = (scenario) =>
   apiClient.post('/api/v1/forecast/whatif', scenario).then(r => r.data);
+
+/** PATCH /api/v1/anomalies/:id/status */
+export const updateAnomalyStatus = (anomalyId, { status, note = null, notify = false }) =>
+  apiClient.patch(`/api/v1/anomalies/${encodeURIComponent(anomalyId)}/status`, {
+    status,
+    note,
+    notify,
+  }).then(r => r.data);
+
+/** POST /api/v1/anomalies/:id/notify */
+export const notifyAnomaly = (anomalyId, note = null) =>
+  apiClient.post(`/api/v1/anomalies/${encodeURIComponent(anomalyId)}/notify`, {
+    note,
+  }).then(r => r.data);

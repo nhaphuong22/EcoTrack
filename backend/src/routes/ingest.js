@@ -37,7 +37,11 @@ router.post('/readings', requireApiKey('INGEST_API_KEY', 'X-Ingest-Key'), async 
 // GET /api/v1/ingest/targets: which buildings/zones the simulator should stream right now.
 router.get('/targets', requireApiKey('INGEST_API_KEY', 'X-Ingest-Key'), async (req, res, next) => {
   try {
-    res.json({ buildings: await ingestService.listTargets() });
+    const [buildings, active_faults] = await Promise.all([
+      ingestService.listTargets(),
+      ingestService.listActiveFaultKeys(),
+    ]);
+    res.json({ buildings, active_faults });
   } catch (err) {
     next(err);
   }

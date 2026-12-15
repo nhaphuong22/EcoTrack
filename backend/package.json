@@ -9,6 +9,7 @@
     "dev": "nodemon src/server.js",
     "test": "vitest run",
     "simulate": "node src/simulator/runSimulator.js",
+    "demo:spike": "node src/simulator/triggerSpike.js",
     "demo:keys": "node scripts/configure-demo-keys.cjs",
     "setup:manager": "node scripts/setup-manager.cjs",
     "setup:admin": "node scripts/setup-admin.cjs",

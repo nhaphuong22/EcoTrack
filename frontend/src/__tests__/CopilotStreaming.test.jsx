@@ -88,4 +88,22 @@ describe('Story 3.6: Copilot Markdown, Sources, and Streaming UI', () => {
     fireEvent.click(retryBtn);
     expect(handleRetry).toHaveBeenCalledTimes(1);
   });
+
+  it('renders fenced code blocks inside a scrollable pre container contained within the bubble', () => {
+    const message = {
+      role: 'assistant',
+      content: '```json\n{\n  "potential_causes": ["Bộ Chiller hoạt động với hiệu suất thấp hơn định mức kéo dài"]\n}\n```',
+    };
+
+    const { container } = render(<ChatMessage message={message} />);
+    const pre = container.querySelector('pre');
+    expect(pre).toBeInTheDocument();
+    expect(pre).toHaveClass('overflow-x-auto');
+    expect(pre).toHaveClass('max-w-full');
+
+    const bubble = pre.closest('.max-w-\\[88\\%\\]');
+    expect(bubble).toBeInTheDocument();
+    expect(bubble).toHaveClass('min-w-0');
+    expect(bubble).toHaveClass('break-words');
+  });
 });

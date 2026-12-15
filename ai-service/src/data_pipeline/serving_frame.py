@@ -563,6 +563,39 @@ def score_timeseries_from_series(rows: List[Dict[str, Any]], limit: int = 168) -
     return scored.tail(limit).reset_index(drop=True)
 
 
+def _classify_live_anomaly(
+    zone_label: str,
+    ratio: float,
+    temp_c: float,
+    temp_delta: float,
+    iso_flagged: bool,
+    thermal_warning: bool,
+    thermal_critical: bool,
+) -> Tuple[str, float, str, str]:
+    """Classify a live anomaly into severity, minimum score, description, and action."""
+    if ratio >= 2.0 or (iso_flagged and ratio >= 1.5) or thermal_critical or (ratio >= 1.6 and thermal_warning):
+        severity = "CRITICAL"
+    else:
+        severity = "MEDIUM"
+
+    min_score = 0.88 if (ratio >= 3.5 or thermal_critical) else (0.72 if severity == "CRITICAL" else 0.55)
+
+    if (ratio >= 3.0 and (thermal_critical or thermal_warning)) or (temp_c >= 45.0 and ratio >= 1.8):
+        description = f"Nghi ngờ chập điện / nguy cơ cháy ({ratio:.2f}x tải, {temp_c:.1f}°C) tại {zone_label}"
+        action = f"Ngắt nhánh cấp điện {zone_label}, kiểm tra CB, mối nối tủ điện và cảm biến nhiệt phòng cháy."
+    elif (thermal_critical or thermal_warning) and ratio < 1.6:
+        description = f"Quá nhiệt cục bộ / mất làm mát ({temp_c:.1f}°C, +{temp_delta:.1f}°C) tại {zone_label}"
+        action = f"Kiểm tra điều hòa cục bộ, van gió lạnh AHU và cảm biến nhiệt tại {zone_label}."
+    elif 1.6 <= ratio < 2.0 and not (thermal_critical or thermal_warning) and temp_delta < 2.0:
+        description = f"Nghi ngờ rò rỉ điện / tải ẩn ({ratio:.2f}x tải, nhiệt độ ổn định {temp_c:.1f}°C) tại {zone_label}"
+        action = f"Kiểm tra dòng rò RCD/ELCB và đo cách điện các nhánh tải tại {zone_label}."
+    else:
+        description = f"Quá tải điện năng / HVAC ({ratio:.2f}x mức nền, {temp_c:.1f}°C) tại {zone_label}"
+        action = f"Kiểm tra lịch chạy HVAC/Chiller, van damper gió và thiết bị công suất lớn tại {zone_label}."
+
+    return severity, min_score, description, action
+
+
 def score_live_readings(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
     Score newly ingested meter readings using XGBoost expected load, Isolation Forest,
@@ -644,15 +677,32 @@ def score_live_readings(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             if max_score > min_score else 0.5
         )
         iso_flagged = (pred_label == -1) and (ratio >= 1.25)
-        if not (iso_flagged or ratio >= 1.6):
+        expected_temp = item.get("expected_temperature_c")
+        temp_delta = (
+            temp_c - float(expected_temp)
+            if isinstance(expected_temp, (int, float)) and np.isfinite(expected_temp)
+            else 0.0
+        )
+        thermal_critical = (temp_c >= 45.0) or (temp_delta >= 15.0)
+        thermal_warning = (temp_c >= 38.0) or (temp_delta >= 8.0)
+        is_load_anomaly = iso_flagged or (ratio >= 1.6)
+        if not (is_load_anomaly or thermal_critical or thermal_warning):
             continue
 
         delta_kwh = max(0.0, hourly_kwh - expected_meter_kwh)
-        severity = "CRITICAL" if (ratio >= 2.0 or (iso_flagged and ratio >= 1.5)) else "MEDIUM"
-        score = round(max(norm_score, 0.72 if severity == "CRITICAL" else 0.55), 4)
-        iso_ts = ts.strftime("%Y-%m-%dT%H:%M:%SZ")
         bldg_id = item.get("building_id", "office_tower_01")
         zone_label = f"Khu vực {zone_id}" if zone_id else "Tổng tòa nhà"
+        severity, base_score, description, suggested_action = _classify_live_anomaly(
+            zone_label=zone_label,
+            ratio=ratio,
+            temp_c=temp_c,
+            temp_delta=temp_delta,
+            iso_flagged=iso_flagged,
+            thermal_warning=thermal_warning,
+            thermal_critical=thermal_critical,
+        )
+        score = round(max(norm_score, base_score), 4)
+        iso_ts = ts.strftime("%Y-%m-%dT%H:%M:%SZ")
 
         events.append({
             "building_id": bldg_id,
@@ -668,7 +718,7 @@ def score_live_readings(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             "outdoor_temp_c": round(temp_c, 1),
             "estimated_waste_vnd": round(delta_kwh * tariff_vnd, 0),
             "estimated_waste_usd": round(delta_kwh * tariff_usd, 2),
-            "description": f"Live load spike ({ratio:.2f}x expected rate) at {zone_label}",
-            "suggested_action": f"Inspect HVAC and equipment draw in {zone_label}.",
+            "description": description,
+            "suggested_action": suggested_action,
         })
     return events

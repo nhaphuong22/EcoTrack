@@ -6,6 +6,7 @@ import {
   generateBatch,
   sendBatch,
   seedBackfill,
+  measureElapsedMs,
   runSimulator,
   parseArgs,
 } from '../src/simulator/runSimulator';
@@ -177,5 +178,82 @@ describe('fleet', () => {
     vi.unstubAllGlobals();
     expect(new Set(posted.map((r) => r.building_id))).toEqual(new Set(['residence_01']));
     expect(posted.filter((r) => r.zone_id).map((r) => r.zone_id)).toEqual(['z-a', 'z-b']);
+  });
+
+  it('scales subsequent ticks by actual elapsed time between ticks so DB dt matches interval_seconds', () => {
+    expect(measureElapsedMs(null, 10000, 3000)).toBe(3000);
+    expect(measureElapsedMs(10000, 14800, 3000)).toBe(4800);
+    expect(measureElapsedMs(10000, 10400, 3000)).toBe(1000);
+    expect(measureElapsedMs(10000, 400000, 3000)).toBe(3000);
+  });
+
+  it('queues and consumes multi-tick demo spike scenarios with distinct kWh and temperature profiles', async () => {
+    const fs = await import('fs');
+    const os = await import('os');
+    const path = await import('path');
+    const {
+      writeSpikeTrigger,
+      consumeSpikeForBuilding,
+      clearSpikeTrigger,
+    } = await import('../src/simulator/demoScenarios');
+    const { parseTriggerArgs } = await import('../src/simulator/triggerSpike');
+
+    const spikeFile = path.join(os.tmpdir(), `ecotrack-spike-test-${Date.now()}.json`);
+    try {
+      const parsed = parseTriggerArgs(['fire', '--zone', 'z4', '--ticks', '2']);
+      expect(parsed).toMatchObject({ scenario: 'fire', zoneId: 'z4', ticks: 2 });
+
+      writeSpikeTrigger(parsed, spikeFile);
+      expect(consumeSpikeForBuilding('residence_01', ['r1'], spikeFile)).toBeNull();
+
+      const first = consumeSpikeForBuilding('office_tower_01', ZONES, spikeFile);
+      expect(first).toMatchObject({ scenario: 'fire', zoneId: 'z4', multiplier: 4.2, minTempC: 48 });
+
+      const batch = generateBatch({ meter_reading: 200, air_temperature: 25 }, {
+        buildingId: 'office_tower_01',
+        anomalyOverride: first,
+      });
+      const z4 = batch.find((r) => r.zone_id === 'z4');
+      const z1 = batch.find((r) => r.zone_id === 'z1');
+      expect(z4.outdoor_temperature_c).toBeGreaterThanOrEqual(48);
+      expect(z4.meter_reading_kwh).toBeGreaterThan(z1.meter_reading_kwh * 4);
+
+      const second = consumeSpikeForBuilding('office_tower_01', ZONES, spikeFile);
+      expect(second).not.toBeNull();
+      expect(consumeSpikeForBuilding('office_tower_01', ZONES, spikeFile)).toBeNull();
+
+      // Default mode (untilResolved) ramps gradually up, holds while open, then cools down gradually on resolution
+      writeSpikeTrigger({ scenario: 'fire', zoneId: 'z5', rampTicks: 4, coolTicks: 3 }, spikeFile);
+      const ramp1 = consumeSpikeForBuilding('office_tower_01', ZONES, spikeFile, []);
+      expect(ramp1).toMatchObject({ phase: 'ramping', loadProgress: 0.25, tempProgress: 0.25 });
+      const ramp1Batch = generateBatch({ meter_reading: 200, air_temperature: 25 }, {
+        buildingId: 'office_tower_01',
+        anomalyOverride: ramp1,
+      });
+      const ramp1Z5 = ramp1Batch.find((r) => r.zone_id === 'z5');
+      expect(ramp1Z5.outdoor_temperature_c).toBeGreaterThan(26);
+      expect(ramp1Z5.outdoor_temperature_c).toBeLessThan(38);
+
+      // Seen active in DB -> escalates cleanly to plateau
+      expect(
+        consumeSpikeForBuilding('office_tower_01', ZONES, spikeFile, [{ building_id: 'office_tower_01', zone_id: 'z5' }])
+      ).toMatchObject({ phase: 'ramping', loadProgress: 0.5 });
+
+      // When active_faults clears (RESOLVED), enters gradual cooling curve rather than snapping off immediately
+      const cool1 = consumeSpikeForBuilding('office_tower_01', ZONES, spikeFile, []);
+      expect(cool1).toMatchObject({ phase: 'cooling' });
+      expect(cool1.tempProgress).toBeLessThan(1);
+      expect(cool1.tempProgress).toBeGreaterThan(0);
+
+      const cool2 = consumeSpikeForBuilding('office_tower_01', ZONES, spikeFile, []);
+      expect(cool2).toMatchObject({ phase: 'cooling' });
+      expect(cool2.tempProgress).toBeLessThan(cool1.tempProgress);
+
+      // Final cooling tick returns null and cleans up spike file
+      expect(consumeSpikeForBuilding('office_tower_01', ZONES, spikeFile, [])).toBeNull();
+    } finally {
+      clearSpikeTrigger(spikeFile);
+      if (fs.existsSync(spikeFile)) fs.unlinkSync(spikeFile);
+    }
   });
 });

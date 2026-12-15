@@ -2,7 +2,7 @@ const express = require('express');
 const prisma = require('../db');
 const { energyCache } = require('../utils/cache');
 const { callAIService } = require('../utils/aiClient');
-const { getHourlyBuildingSeries } = require('../utils/liveSeries');
+const { getHourlyBuildingSeries, getCurrentBuildingLivePoint } = require('../utils/liveSeries');
 const { z } = require('zod');
 const { requireRole } = require('../middleware/requireUser');
 
@@ -64,7 +64,8 @@ router.get('/timeseries', async (req, res, next) => {
 
     if (cached !== null) {
       res.setHeader('X-Cache', 'HIT');
-      return res.json(cached);
+      const livePoint = await getCurrentBuildingLivePoint('office_tower_01');
+      return res.json(livePoint ? { ...cached, live_point: livePoint } : cached);
     }
 
     res.setHeader('X-Cache', 'MISS');
@@ -76,7 +77,8 @@ router.get('/timeseries', async (req, res, next) => {
         })
       : await callAIService(`/internal/energy/timeseries?limit=${limit}`);
     energyCache.set(cacheKey, data);
-    res.json(data);
+    const livePoint = await getCurrentBuildingLivePoint('office_tower_01');
+    res.json(livePoint ? { ...data, live_point: livePoint } : data);
   } catch (err) {
     next(err);
   }

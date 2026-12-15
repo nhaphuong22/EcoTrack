@@ -1,5 +1,6 @@
 import { useEffect } from 'react';
-import { X, Bot, Zap, Thermometer, Droplets, Clock, ArrowRight } from 'lucide-react';
+import { X, Bot, Zap, Thermometer, Droplets, Clock, ArrowRight, ShieldAlert } from 'lucide-react';
+import { getZoneHourlyKwh, formatZoneKwh } from '../../lib/zoneReading';
 
 function Reading({ icon: Icon, label, value, note, noteTone = 'text-muted' }) {
   return (
@@ -14,7 +15,7 @@ function Reading({ icon: Icon, label, value, note, noteTone = 'text-muted' }) {
   );
 }
 
-export default function ZoneDetailModal({ zone, isOpen, onClose, onAskCopilot }) {
+export default function ZoneDetailModal({ zone, activeAnomaly = null, isOpen, onClose, onAskCopilot, onHandleAnomaly }) {
   useEffect(() => {
     function handleKeyDown(e) {
       if (e.key === 'Escape') onClose();
@@ -31,9 +32,8 @@ export default function ZoneDetailModal({ zone, isOpen, onClose, onAskCopilot })
   const temp = Number.isFinite(reading.outdoor_temperature_c)
     ? `${reading.outdoor_temperature_c.toFixed(1)}°C`
     : 'N/A';
-  const kwh = Number.isFinite(reading.meter_reading_kwh)
-    ? `${reading.meter_reading_kwh > 0 && reading.meter_reading_kwh < 1 ? reading.meter_reading_kwh.toFixed(4) : reading.meter_reading_kwh.toFixed(1)} kWh`
-    : 'N/A';
+  const kwh = formatZoneKwh(reading) || 'N/A';
+  const hourlyKwh = getZoneHourlyKwh(reading);
   const humidity = Number.isFinite(reading.relative_humidity_pct)
     ? `${Math.round(reading.relative_humidity_pct)}%`
     : 'N/A';
@@ -45,9 +45,9 @@ export default function ZoneDetailModal({ zone, isOpen, onClose, onAskCopilot })
       })
     : 'Chưa có dữ liệu';
 
-  // State evaluation
-  const isHighWaste = reading.meter_reading_kwh > 80;
-  const isWarm = reading.outdoor_temperature_c > 26;
+  // State evaluation: Normal vs Red Alert
+  const isHighWaste = Number.isFinite(hourlyKwh) && hourlyKwh > 80;
+  const isHot = reading.outdoor_temperature_c > 28;
 
   return (
     <div
@@ -84,15 +84,15 @@ export default function ZoneDetailModal({ zone, isOpen, onClose, onAskCopilot })
               icon={Zap}
               label="Tiêu thụ"
               value={kwh}
-              note={isHighWaste ? 'Tải tiêu thụ cao' : 'Mức bình thường'}
+              note={isHighWaste ? 'Cảnh báo tải cao' : 'Bình thường'}
               noteTone={isHighWaste ? 'text-crit' : 'text-ok'}
             />
             <Reading
               icon={Thermometer}
               label="Nhiệt độ"
               value={temp}
-              note={isWarm ? 'Hơi ấm' : 'Mát mẻ (Chuẩn)'}
-              noteTone={isWarm ? 'text-warn' : 'text-ok'}
+              note={isHot ? 'Cảnh báo nhiệt cao' : 'Bình thường'}
+              noteTone={isHot ? 'text-crit' : 'text-ok'}
             />
             <Reading icon={Droplets} label="Độ ẩm" value={humidity} note="Độ ẩm tương đối" />
           </div>
@@ -105,11 +105,27 @@ export default function ZoneDetailModal({ zone, isOpen, onClose, onAskCopilot })
               <span className="num font-medium text-ink">{time}</span>
             </div>
             <p className="mt-3 leading-relaxed text-ink-2">
-              {isHighWaste
-                ? 'Phòng này đang có dấu hiệu tiêu thụ điện năng vượt mức thông thường. Cần kiểm tra hệ thống chiếu sáng và máy lạnh.'
+              {activeAnomaly
+                ? activeAnomaly.description || activeAnomaly.suggested_action || 'Khu vực đang có sự cố chưa được xử lý.'
+                : isHighWaste || isHot
+                ? 'Phòng này đang có dấu hiệu tiêu thụ điện hoặc nhiệt độ vượt mức thông thường. Cần kiểm tra thiết bị và hệ thống làm mát.'
                 : 'Các chỉ số vi khí hậu và năng lượng tại phòng này đang duy trì ở dải vận hành tối ưu.'}
             </p>
           </div>
+
+          {activeAnomaly && onHandleAnomaly && (
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onHandleAnomaly(activeAnomaly);
+              }}
+              className="btn w-full gap-2 bg-crit py-3 text-white hover:opacity-90"
+            >
+              <ShieldAlert size={17} aria-hidden="true" />
+              <span>Chọn phương án xử lý &amp; gửi cảnh báo</span>
+            </button>
+          )}
 
           <button
             id="zone-ask-copilot-btn"

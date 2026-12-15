@@ -1,5 +1,5 @@
-import { useState, useCallback } from 'react';
-import { Sparkles, AlertCircle, LayoutDashboard, Map, Cpu, ArrowRight, FileBarChart, FlaskConical } from 'lucide-react';
+import { useState, useCallback, useMemo, useEffect } from 'react';
+import { Sparkles, AlertCircle, LayoutDashboard, Map, Cpu, ArrowRight, FileBarChart, FlaskConical, ShieldAlert } from 'lucide-react';
 import MLOpsPanel from './components/dashboard/MLOpsPanel';
 import { canViewMLOps } from './hooks/useMLOpsStatus';
 import Sidebar from './components/layout/Sidebar';
@@ -7,24 +7,72 @@ import Header from './components/layout/Header';
 import MetricCards from './components/dashboard/MetricCards';
 import ForecastChart from './components/dashboard/ForecastChart';
 import AnomalyTable from './components/dashboard/AnomalyTable';
+import AnomalyActionModal from './components/dashboard/AnomalyActionModal';
 import FloorPlan from './components/dashboard/FloorPlan';
 import SystemStatus from './components/dashboard/SystemStatus';
 import CopilotDrawer from './components/copilot/CopilotDrawer';
 import { useEnergyData } from './hooks/useEnergyData';
+import { useLiveReadings } from './hooks/useLiveReadings';
 import { useCopilot } from './hooks/useCopilot';
 import { buildAnomalyPrompt, buildZonePrompt } from './lib/copilotPrompt';
-import { API_BASE_URL } from './services/api';
+import { API_BASE_URL, fetchZones } from './services/api';
 import MonthlyReport from './components/reports/MonthlyReport';
 import WhatIfPanel from './components/dashboard/WhatIfPanel';
 
 export default function App({ user = null, onBackToPortal = null, onLogout = null }) {
   const showMLOps = canViewMLOps(user);
   const [timeRangeHours, setTimeRangeHours] = useState(168);
-  const { metrics, timeSeries, anomalies, forecast, loading, error, lastUpdated, refetch } = useEnergyData(timeRangeHours);
+  const { metrics, timeSeries, livePoint, anomalies, forecast, loading, error, lastUpdated, refetch, applyAnomalyUpdate } = useEnergyData(timeRangeHours);
   const { messages, isLoading: copilotLoading, error: copilotError, sendMessage, stopStreaming, retry, clearHistory } = useCopilot();
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [activeTab, setActiveTab] = useState('dashboard'); // 'dashboard' | 'floorplan' | 'reports' | 'whatif' | 'mlops'
+  const [selectedAnomalyId, setSelectedAnomalyId] = useState(null);
+  const [initialZones, setInitialZones] = useState([]);
+  const [zonesLoading, setZonesLoading] = useState(true);
+  const [zonesError, setZonesError] = useState(null);
+
+  const loadFloorZones = useCallback(async () => {
+    setZonesLoading(true);
+    try {
+      const data = await fetchZones('office_tower_01');
+      setInitialZones(data?.zones || []);
+      setZonesError(null);
+    } catch (err) {
+      setZonesError(err?.message || 'Không thể tải danh sách khu vực');
+    } finally {
+      setZonesLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadFloorZones();
+  }, [loadFloorZones]);
+
+  const liveFloorState = useLiveReadings('office_tower_01', initialZones);
+  const floorPlanState = useMemo(
+    () => ({ ...liveFloorState, loading: zonesLoading, error: zonesError }),
+    [liveFloorState, zonesLoading, zonesError]
+  );
+
+  const handleSelectTab = useCallback((nextTab) => {
+    setActiveTab(nextTab);
+    if (nextTab === 'floorplan' && zonesError && !zonesLoading) {
+      loadFloorZones();
+    }
+  }, [zonesError, zonesLoading, loadFloorZones]);
+
+  const unresolvedAnomalies = useMemo(
+    () => (anomalies || []).filter((a) => ['OPEN', 'ACKNOWLEDGED'].includes(String(a?.status || 'OPEN').toUpperCase())),
+    [anomalies]
+  );
+  const openCount = unresolvedAnomalies.length;
+  const primaryUrgentAnomaly = unresolvedAnomalies.find((a) => String(a?.severity || '').toUpperCase() === 'CRITICAL') || unresolvedAnomalies[0] || null;
+  const selectedAnomaly = useMemo(
+    () => (anomalies || []).find((a) => a.id === selectedAnomalyId) || null,
+    [anomalies, selectedAnomalyId]
+  );
+  const canManageAnomalies = Boolean(!user || ['ADMIN', 'MANAGER', 'TECHNICIAN'].includes(user.role));
 
   const handleAskCopilot = useCallback((anomaly) => {
     const prompt = buildAnomalyPrompt(anomaly);
@@ -146,17 +194,23 @@ export default function App({ user = null, onBackToPortal = null, onLogout = nul
             role="tab"
             type="button"
             aria-selected={activeTab === 'floorplan'}
-            onClick={() => setActiveTab('floorplan')}
+            onClick={() => handleSelectTab('floorplan')}
             className={tabClass(activeTab === 'floorplan')}
           >
             <span className="flex items-center gap-2.5">
               <Map size={17} aria-hidden="true" />
               <span>Mặt bằng 2D</span>
             </span>
-            <span
-              className={`h-2 w-2 rounded-full ${activeTab === 'floorplan' ? 'bg-[#6ee7b7]' : 'bg-ok'} animate-pulse`}
-              aria-hidden="true"
-            />
+            {openCount > 0 ? (
+              <span className="num rounded-full bg-crit px-1.5 py-0.5 text-[10px] font-bold text-white">
+                {openCount}
+              </span>
+            ) : (
+              <span
+                className={`h-2 w-2 rounded-full ${activeTab === 'floorplan' ? 'bg-[#6ee7b7]' : 'bg-ok'} animate-pulse`}
+                aria-hidden="true"
+              />
+            )}
           </button>
 
           {showMLOps && (
@@ -191,6 +245,47 @@ export default function App({ user = null, onBackToPortal = null, onLogout = nul
         />
 
         <main className="mx-auto w-full max-w-screen-2xl flex-1 space-y-5 px-4 py-6 pb-24 sm:px-6 lg:px-8">
+          {/* Persistent urgent alert banner until operators resolve active incidents */}
+          {primaryUrgentAnomaly && (
+            <div
+              data-testid="urgent-anomaly-banner"
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border-2 border-crit bg-crit-bg px-4 py-3.5 text-crit shadow-[0_8px_24px_-10px_rgba(185,34,44,0.45)]"
+            >
+              <div className="flex min-w-0 items-start gap-3">
+                <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-crit text-white">
+                  <ShieldAlert size={18} className="animate-pulse" aria-hidden="true" />
+                </span>
+                <div className="min-w-0">
+                  <p className="text-sm font-bold">
+                    CẢNH BÁO KHẨN: {openCount} sự cố đang cần xử lý — {primaryUrgentAnomaly.subsystem || 'Hệ thống tòa nhà'}
+                  </p>
+                  <p className="mt-0.5 text-xs text-ink-2">
+                    {primaryUrgentAnomaly.description || primaryUrgentAnomaly.suggested_action || 'Phát hiện mức tiêu thụ hoặc nhiệt độ vượt ngưỡng an toàn.'}
+                  </p>
+                </div>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleAskCopilot(primaryUrgentAnomaly)}
+                  className="btn btn-quiet btn-sm border-crit/30 text-crit hover:bg-white"
+                >
+                  <Sparkles size={13} aria-hidden="true" />
+                  <span>Hỏi Copilot</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedAnomalyId(primaryUrgentAnomaly.id)}
+                  className="btn btn-sm bg-crit text-white hover:opacity-90"
+                >
+                  <span>Xử lý ngay</span>
+                  <ArrowRight size={13} aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Error banner */}
           {activeTab === 'dashboard' && error && (
             <div role="alert" className="flex items-start gap-3 rounded-2xl border border-crit/30 bg-crit-bg px-4 py-3 text-sm text-crit">
@@ -213,7 +308,9 @@ export default function App({ user = null, onBackToPortal = null, onLogout = nul
 
               <ForecastChart
                 timeSeries={timeSeries}
+                livePoint={livePoint}
                 forecast={forecast}
+                anomalies={anomalies}
                 windowHours={timeRangeHours}
                 loading={loading && timeSeries.length === 0}
               />
@@ -224,6 +321,7 @@ export default function App({ user = null, onBackToPortal = null, onLogout = nul
                     anomalies={anomalies}
                     loading={loading && anomalies.length === 0}
                     onAskCopilot={handleAskCopilot}
+                    onHandleAnomaly={(anom) => setSelectedAnomalyId(anom.id)}
                   />
                 </div>
 
@@ -237,7 +335,12 @@ export default function App({ user = null, onBackToPortal = null, onLogout = nul
           ) : activeTab === 'mlops' && showMLOps ? (
             <MLOpsPanel isAdmin={user?.role === 'ADMIN'} />
           ) : (
-            <FloorPlan onAskCopilot={handleAskCopilotZone} />
+            <FloorPlan
+              anomalies={anomalies}
+              liveState={floorPlanState}
+              onAskCopilot={handleAskCopilotZone}
+              onHandleAnomaly={(anom) => setSelectedAnomalyId(anom.id)}
+            />
           )}
         </main>
       </div>
@@ -280,6 +383,14 @@ export default function App({ user = null, onBackToPortal = null, onLogout = nul
         stopStreaming={stopStreaming}
         retry={retry}
         clearHistory={clearHistory}
+      />
+
+      <AnomalyActionModal
+        anomaly={selectedAnomaly}
+        isOpen={Boolean(selectedAnomaly)}
+        onClose={() => setSelectedAnomalyId(null)}
+        onUpdated={applyAnomalyUpdate}
+        canManage={canManageAnomalies}
       />
     </div>
   );

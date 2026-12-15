@@ -120,7 +120,8 @@ describe('FloorPlan - Story 2.2 Live Floor Plan & Copilot Integration', () => {
     await waitFor(() => {
       expect(screen.getByText('35.5 kWh')).toBeInTheDocument();
       expect(screen.getByText('88.0 kWh')).toBeInTheDocument();
-      expect(screen.getByText('Lãng phí cao')).toBeInTheDocument(); // For z2 > 80 kWh
+      expect(screen.getAllByText('Bình thường').length).toBeGreaterThanOrEqual(2);
+      expect(screen.getByText('Cảnh báo')).toBeInTheDocument(); // For z2 > 80 kWh
     });
 
     // Switch back to "Nhiệt độ"
@@ -129,8 +130,8 @@ describe('FloorPlan - Story 2.2 Live Floor Plan & Copilot Integration', () => {
 
     await waitFor(() => {
       expect(screen.getByText('24.2°C')).toBeInTheDocument();
-      expect(screen.getByText('Tối ưu')).toBeInTheDocument(); // For z1: 22-25°C
-      expect(screen.getByText('Nhiệt cao')).toBeInTheDocument(); // For z2 > 28°C
+      expect(screen.getAllByText('Bình thường').length).toBeGreaterThanOrEqual(2); // z1, z3 <= 28°C
+      expect(screen.getByText('Cảnh báo')).toBeInTheDocument(); // z2 > 28°C
     });
   });
 
@@ -145,11 +146,11 @@ describe('FloorPlan - Story 2.2 Live Floor Plan & Copilot Integration', () => {
     expect(MockEventSource.instances.length).toBeGreaterThan(0);
     const es = MockEventSource.instances[0];
 
-    // Simulate incoming SSE event for z1
+    // Simulate incoming SSE event for z1 (27.8°C remains "Bình thường", no "Hơi ấm")
     act(() => {
       es.emit('reading', {
         zone_id: 'z1',
-      building_id: 'office_tower_01',
+        building_id: 'office_tower_01',
         outdoor_temperature_c: 27.8,
         meter_reading_kwh: 92.4,
         relative_humidity_pct: 65,
@@ -157,10 +158,27 @@ describe('FloorPlan - Story 2.2 Live Floor Plan & Copilot Integration', () => {
       });
     });
 
-    // Temperature changes without reload
+    // Temperature changes without reload and never renders removed warm tier
     await waitFor(() => {
       expect(screen.getByText('27.8°C')).toBeInTheDocument();
-      expect(screen.getByText('Hơi ấm')).toBeInTheDocument();
+      expect(screen.queryByText(/Hơi ấm|Ấm\)/)).not.toBeInTheDocument();
+    });
+
+    // Exceeding >28°C turns z1 into red alert ("Cảnh báo")
+    act(() => {
+      es.emit('reading', {
+        zone_id: 'z1',
+        building_id: 'office_tower_01',
+        outdoor_temperature_c: 31.2,
+        meter_reading_kwh: 95.0,
+        relative_humidity_pct: 68,
+        timestamp: '2026-10-22T08:06:00Z',
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('31.2°C')).toBeInTheDocument();
+      expect(screen.getAllByText('Cảnh báo').length).toBeGreaterThanOrEqual(2);
     });
   });
 
@@ -206,5 +224,55 @@ describe('FloorPlan - Story 2.2 Live Floor Plan & Copilot Integration', () => {
       expect(badge).toBeInTheDocument();
       expect(badge).toHaveTextContent('Trực tuyến');
     });
+  });
+
+  it('normalizes sub-hourly live SSE ticks to hourly kWh/h in Waste mode', async () => {
+    render(<FloorPlan buildingId="office_tower_01" />);
+
+    await waitFor(() => {
+      expect(screen.getByText('24.2°C')).toBeInTheDocument();
+    });
+
+    const es = MockEventSource.instances[0];
+    act(() => {
+      es.emit('reading', {
+        zone_id: 'z3',
+        building_id: 'office_tower_01',
+        outdoor_temperature_c: 49.0,
+        meter_reading_kwh: 0.09,
+        interval_seconds: 3,
+        relative_humidity_pct: 70,
+        timestamp: '2026-10-22T08:05:00Z',
+      });
+    });
+
+    fireEvent.click(document.getElementById('mode-toggle-waste'));
+
+    await waitFor(() => {
+      expect(screen.getByText('108.0 kWh/h')).toBeInTheDocument();
+    });
+  });
+
+  it('keeps pulsing red alert state on a zone with an OPEN anomaly until resolved', async () => {
+    render(
+      <FloorPlan
+        buildingId="office_tower_01"
+        anomalies={[
+          {
+            id: 'ANOM-LIVE-z3',
+            zone_id: 'z3',
+            status: 'OPEN',
+            severity: 'CRITICAL',
+            description: 'Nghi ngờ chập điện tại Khu vực z3',
+          },
+        ]}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('CÓ SỰ CỐ')).toBeInTheDocument();
+    });
+    const z3Btn = screen.getAllByRole('button').find((el) => el.getAttribute('aria-label')?.includes('Phòng 103'));
+    expect(z3Btn.getAttribute('aria-label')).toContain('CÓ SỰ CỐ');
   });
 });

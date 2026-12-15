@@ -16,6 +16,7 @@ class LiveScoreItem(BaseModel):
     meter_reading_kwh: float
     interval_seconds: Optional[float] = 3600.0
     outdoor_temperature_c: Optional[float] = None
+    expected_temperature_c: Optional[float] = None
     recent_meter_hourly_kwhs: List[float] = Field(default_factory=list)
     recent_building_hourly_kwhs: List[float] = Field(default_factory=list)
 

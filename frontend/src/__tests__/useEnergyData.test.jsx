@@ -3,7 +3,7 @@ import { renderHook, act } from '@testing-library/react';
 import { useEnergyData } from '../hooks/useEnergyData';
 import * as api from '../services/api';
 
-vi.mock('../services/api', () => ({ fetchMetrics: vi.fn(), fetchTimeSeries: vi.fn(),
+vi.mock('../services/api', () => ({ API_BASE_URL: 'http://localhost:5000', fetchMetrics: vi.fn(), fetchTimeSeries: vi.fn(),
   fetchAnomalies: vi.fn(), fetchForecast: vi.fn() }));
 beforeEach(() => {
   vi.useFakeTimers();
@@ -39,5 +39,57 @@ describe('Dashboard startup recovery', () => {
     second.unmount();
     await act(async () => vi.advanceTimersByTimeAsync(5000));
     expect(api.fetchMetrics).toHaveBeenCalledTimes(2);
+  });
+
+  it('updates livePoint from SSE building reading ticks scaled by interval_seconds', async () => {
+    const listeners = {};
+    const OriginalEventSource = global.EventSource;
+    global.EventSource = class MockEventSource {
+      addEventListener(type, cb) {
+        listeners[type] = cb;
+      }
+      close() {}
+    };
+
+    try {
+      const { result } = renderHook(() => useEnergyData());
+      await act(async () => {});
+
+      act(() => {
+        // Zone reading should not replace whole-building chart livePoint
+        listeners.reading({
+          data: JSON.stringify({
+            building_id: 'office_tower_01',
+            zone_id: 'z3',
+            timestamp: '2026-12-15T15:35:00.000Z',
+            meter_reading_kwh: 0.05,
+            interval_seconds: 3,
+          }),
+        });
+      });
+      expect(result.current.livePoint).toBeNull();
+
+      act(() => {
+        listeners.reading({
+          data: JSON.stringify({
+            building_id: 'office_tower_01',
+            zone_id: null,
+            timestamp: '2026-12-15T15:35:03.000Z',
+            meter_reading_kwh: 0.2,
+            interval_seconds: 3,
+            outdoor_temperature_c: 29.4,
+          }),
+        });
+      });
+
+      expect(result.current.livePoint).toEqual({
+        timestamp: '2026-12-15T15:35:03.000Z',
+        meter_reading_kwh: 240,
+        outdoor_temperature_c: 29.4,
+        is_live: true,
+      });
+    } finally {
+      global.EventSource = OriginalEventSource;
+    }
   });
 });

@@ -79,12 +79,14 @@ async function ingestReadings(readings) {
   // Skip per-reading SSE broadcast & live anomaly scoring for large historical backfill batches.
   if (inserted.length > 0 && inserted.length <= 20) {
     for (const r of inserted) {
+      const intervalSec = intervalByKey.get(`${r.building_id}:${r.zone_id || ''}:${r.timestamp.toISOString()}`);
       readingStreamService.broadcastReading({
         meter_id: r.meter_id,
         building_id: r.building_id,
         zone_id: r.zone_id,
         timestamp: r.timestamp.toISOString(),
         meter_reading_kwh: r.meter_reading_kwh,
+        ...(typeof intervalSec === 'number' ? { interval_seconds: intervalSec } : {}),
         outdoor_temperature_c: r.outdoor_temperature_c,
         relative_humidity_pct: r.relative_humidity_pct,
       });
@@ -113,7 +115,47 @@ async function listTargets() {
   }));
 }
 
+async function listActiveFaultKeys() {
+  if (typeof prisma.anomalyEvent?.findMany !== 'function') {
+    return [];
+  }
+  const recentWindow = new Date(Date.now() - 30 * 60 * 1000);
+  const events = await prisma.anomalyEvent.findMany({
+    where: {
+      id: { startsWith: 'ANOM-LIVE-' },
+      OR: [
+        { status: { in: ['OPEN', 'ACKNOWLEDGED'] } },
+        // Include recent RESOLVED and IGNORED rows so only the newest status per zone wins.
+        { timestamp: { gte: recentWindow } },
+      ],
+    },
+    orderBy: { timestamp: 'desc' },
+    take: 50,
+    select: {
+      building_id: true,
+      status: true,
+      snapshot: true,
+    },
+  });
+  const latestByZone = new Map();
+  for (const row of events) {
+    const zoneId = row.snapshot?.zone_id || null;
+    const key = `${row.building_id}:${zoneId || ''}`;
+    if (!latestByZone.has(key)) {
+      latestByZone.set(key, {
+        building_id: row.building_id,
+        zone_id: zoneId,
+        status: String(row.status || 'OPEN').toUpperCase(),
+      });
+    }
+  }
+  return [...latestByZone.values()]
+    .filter((entry) => entry.status !== 'RESOLVED')
+    .map(({ building_id, zone_id }) => ({ building_id, zone_id }));
+}
+
 module.exports = {
   ingestReadings,
   listTargets,
+  listActiveFaultKeys,
 };

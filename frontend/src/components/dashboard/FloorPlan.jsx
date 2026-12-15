@@ -2,26 +2,23 @@ import { useState, useEffect } from 'react';
 import { Thermometer, Zap, Radio, Info } from 'lucide-react';
 import { fetchZones } from '../../services/api';
 import { useLiveReadings } from '../../hooks/useLiveReadings';
+import { getZoneHourlyKwh, formatZoneKwh } from '../../lib/zoneReading';
 import ZoneDetailModal from './ZoneDetailModal';
 
 // Room states: fill and stroke are drawn in the SVG, `textColor` is for any HTML consumer.
 const NO_READING = { fill: '#edf1ef', stroke: '#a9b8b3', statusText: 'Chưa có đo', textColor: 'text-muted' };
 
-// Helper to determine color and text status for temperature
+// 2 binary operating states across FloorPlan: Normal vs Red Alert (over threshold or active incident).
 function getTempColorAndStatus(temp) {
   if (!Number.isFinite(temp)) return NO_READING;
-  if (temp < 22) return { fill: '#dce7fb', stroke: '#1f55cc', statusText: 'Mát lạnh', textColor: 'text-signal' };
-  if (temp <= 25) return { fill: '#d9efe2', stroke: '#17784a', statusText: 'Tối ưu', textColor: 'text-ok' };
-  if (temp <= 28) return { fill: '#fbecc9', stroke: '#c07a00', statusText: 'Hơi ấm', textColor: 'text-warn' };
-  return { fill: '#fbdad6', stroke: '#bd2630', statusText: 'Nhiệt cao', textColor: 'text-crit' };
+  if (temp > 28) return { fill: '#fbdad6', stroke: '#bd2630', statusText: 'Cảnh báo', textColor: 'text-crit' };
+  return { fill: '#d9efe2', stroke: '#17784a', statusText: 'Bình thường', textColor: 'text-ok' };
 }
 
-// Helper to determine color and text status for energy waste/consumption
 function getWasteColorAndStatus(kwh) {
   if (!Number.isFinite(kwh)) return NO_READING;
-  if (kwh < 40) return { fill: '#d9efe2', stroke: '#17784a', statusText: 'Tiết kiệm', textColor: 'text-ok' };
-  if (kwh <= 80) return { fill: '#fbecc9', stroke: '#c07a00', statusText: 'Trung bình', textColor: 'text-warn' };
-  return { fill: '#fbdad6', stroke: '#bd2630', statusText: 'Lãng phí cao', textColor: 'text-crit' };
+  if (kwh > 80) return { fill: '#fbdad6', stroke: '#bd2630', statusText: 'Cảnh báo', textColor: 'text-crit' };
+  return { fill: '#d9efe2', stroke: '#17784a', statusText: 'Bình thường', textColor: 'text-ok' };
 }
 
 // Coordinates map for the 10 rooms (5 North Wing rooms, 5 South Wing rooms)
@@ -42,45 +39,65 @@ const ROOM_LAYOUTS = [
   { id: 'z10', x: 800, y: 310, w: 170, h: 180, label: 'Phòng 110' },
 ];
 
-export default function FloorPlan({ buildingId = 'office_tower_01', onAskCopilot }) {
+export default function FloorPlan({
+  buildingId = 'office_tower_01',
+  anomalies = [],
+  liveState = null,
+  onAskCopilot,
+  onHandleAnomaly,
+}) {
+  const useInternal = !liveState;
   const [initialZones, setInitialZones] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
+  const [internalLoading, setInternalLoading] = useState(useInternal);
+  const [internalError, setInternalError] = useState(null);
   const [metricMode, setMetricMode] = useState('temp'); // 'temp' | 'waste'
   const [selectedZone, setSelectedZone] = useState(null);
 
-  // Load initial zones list
+  // Load initial zones list only when not preloaded by parent App
   useEffect(() => {
+    if (!useInternal) return undefined;
     let isMounted = true;
-    setLoading(true);
+    setInternalLoading(true);
 
     fetchZones(buildingId)
       .then((data) => {
         if (isMounted) {
           setInitialZones(data.zones || []);
-          setError(null);
+          setInternalError(null);
         }
       })
       .catch((err) => {
         if (isMounted) {
           console.error('[FloorPlan] Failed to fetch initial zones:', err);
-          setError(err.message || 'Không thể tải danh sách khu vực');
+          setInternalError(err.message || 'Không thể tải danh sách khu vực');
         }
       })
       .finally(() => {
-        if (isMounted) setLoading(false);
+        if (isMounted) setInternalLoading(false);
       });
 
     return () => {
       isMounted = false;
     };
-  }, [buildingId]);
+  }, [buildingId, useInternal]);
 
-  // Hook live readings from SSE stream
-  const { zones, isConnected, retryAttempt } = useLiveReadings(buildingId, initialZones);
+  // Hook live readings from SSE stream when standalone
+  const internalLive = useLiveReadings(buildingId, initialZones, useInternal);
+  const { zones, isConnected, retryAttempt } = liveState || internalLive;
+  const loading = liveState ? liveState.loading : internalLoading;
+  const error = liveState ? liveState.error : internalError;
 
   // Map zone data by ID for instant O(1) lookup
   const zoneDataMap = new Map((zones || []).map((z) => [z.id, z]));
+  const activeZoneAnomalies = new Map();
+  for (const anom of anomalies || []) {
+    const status = String(anom?.status || 'OPEN').toUpperCase();
+    if (!['OPEN', 'ACKNOWLEDGED'].includes(status)) continue;
+    const zId = anom.zone_id || anom.subsystem?.match(/\b(z\d+|r\d+)\b/i)?.[1]?.toLowerCase();
+    if (zId && !activeZoneAnomalies.has(zId)) {
+      activeZoneAnomalies.set(zId, anom);
+    }
+  }
 
   const segBtn = (active) =>
     `flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-semibold transition-colors ${
@@ -88,15 +105,12 @@ export default function FloorPlan({ buildingId = 'office_tower_01', onAskCopilot
     }`;
 
   const legendTemp = [
-    ['#1f55cc', '#dce7fb', '<22°C (Mát)'],
-    ['#17784a', '#d9efe2', '22-25°C (Chuẩn)'],
-    ['#c07a00', '#fbecc9', '25-28°C (Ấm)'],
-    ['#bd2630', '#fbdad6', '>28°C (Nóng)'],
+    ['#17784a', '#d9efe2', '≤28°C (Bình thường)'],
+    ['#bd2630', '#fbdad6', '>28°C / Sự cố (Cảnh báo)'],
   ];
   const legendWaste = [
-    ['#17784a', '#d9efe2', '<40 kWh (Thấp)'],
-    ['#c07a00', '#fbecc9', '40-80 kWh (Vừa)'],
-    ['#bd2630', '#fbdad6', '>80 kWh (Cao)'],
+    ['#17784a', '#d9efe2', '≤80 kWh (Bình thường)'],
+    ['#bd2630', '#fbdad6', '>80 kWh / Sự cố (Cảnh báo)'],
   ];
 
   return (
@@ -158,7 +172,7 @@ export default function FloorPlan({ buildingId = 'office_tower_01', onAskCopilot
 
       {/* SVG Floor Plan Canvas */}
       <div className="relative m-4 overflow-hidden rounded border border-line-strong bg-white p-3">
-        {loading && (
+        {loading && (!zones || zones.length === 0) && (
           <div className="absolute inset-0 z-10 flex items-center justify-center bg-white/85 text-sm text-ink-2" aria-busy="true">
             <span className="mr-2 inline-block h-4 w-4 animate-spin rounded-full border-2 border-line border-t-shell" aria-hidden="true" />
             Đang tải sơ đồ mặt bằng...
@@ -197,23 +211,28 @@ export default function FloorPlan({ buildingId = 'office_tower_01', onAskCopilot
             const reading = zoneData.latest_reading || {};
 
             const tempVal = reading.outdoor_temperature_c;
-            const kwhVal = reading.meter_reading_kwh;
+            const kwhVal = getZoneHourlyKwh(reading);
+            const activeAnomaly = activeZoneAnomalies.get(layout.id) || null;
 
-            const style =
+            const baseStyle =
               metricMode === 'temp'
                 ? getTempColorAndStatus(tempVal)
                 : getWasteColorAndStatus(kwhVal);
+            const style = activeAnomaly
+              ? { fill: '#fbdad6', stroke: '#b9222c', statusText: 'CÓ SỰ CỐ', textColor: 'text-crit' }
+              : baseStyle;
 
             const displayValue =
               metricMode === 'temp'
                 ? Number.isFinite(tempVal)
                   ? `${tempVal.toFixed(1)}°C`
                   : '--°C'
-                : Number.isFinite(kwhVal)
-                ? `${kwhVal > 0 && kwhVal < 1 ? kwhVal.toFixed(4) : kwhVal.toFixed(1)} kWh`
-                : '-- kWh';
+                : formatZoneKwh(reading) || '-- kWh';
 
             const northRow = layout.y < 200;
+
+            const isThresholdAlert = metricMode === 'temp' ? tempVal > 28 : kwhVal > 80;
+            const isAlert = Boolean(activeAnomaly) || isThresholdAlert;
 
             return (
               <g
@@ -237,9 +256,9 @@ export default function FloorPlan({ buildingId = 'office_tower_01', onAskCopilot
                   width={layout.w}
                   height={layout.h}
                   fill={style.fill}
-                  stroke="#0e1e1d"
-                  strokeWidth="2.5"
-                  className="transition-colors duration-500"
+                  stroke={isAlert ? '#b9222c' : '#0e1e1d'}
+                  strokeWidth={isAlert ? '3.5' : '2.5'}
+                  className={`transition-colors duration-500 ${activeAnomaly ? 'animate-pulse' : ''}`}
                 />
                 {/* State edge on the corridor side of the room */}
                 <rect
@@ -346,9 +365,11 @@ export default function FloorPlan({ buildingId = 'office_tower_01', onAskCopilot
 
       <ZoneDetailModal
         zone={selectedZone}
+        activeAnomaly={selectedZone ? activeZoneAnomalies.get(selectedZone.id) || null : null}
         isOpen={Boolean(selectedZone)}
         onClose={() => setSelectedZone(null)}
         onAskCopilot={onAskCopilot}
+        onHandleAnomaly={onHandleAnomaly}
       />
     </section>
   );

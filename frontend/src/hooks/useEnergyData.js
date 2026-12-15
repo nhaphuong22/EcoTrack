@@ -1,9 +1,11 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { API_BASE_URL, fetchMetrics, fetchTimeSeries, fetchAnomalies, fetchForecast } from '../services/api';
+import { getZoneHourlyKwh } from '../lib/zoneReading';
 
 export function useEnergyData(timeSeriesLimit = 168) {
   const [metrics, setMetrics]       = useState(null);
   const [timeSeries, setTimeSeries] = useState([]);
+  const [livePoint, setLivePoint]   = useState(null);
   const [anomalies, setAnomalies]   = useState([]);
   const [forecast, setForecast] = useState([]);
   const [loading, setLoading]       = useState(true);
@@ -11,6 +13,7 @@ export function useEnergyData(timeSeriesLimit = 168) {
   const [lastUpdated, setLastUpdated] = useState(null);
   const retryTimer = useRef(null);
   const requestVersion = useRef(0);
+  const lastLiveHourRef = useRef(null);
 
   const load = useCallback(async (attempt = 0) => {
     clearTimeout(retryTimer.current);
@@ -22,7 +25,14 @@ export function useEnergyData(timeSeriesLimit = 168) {
       const apply = (request, setter) => request.then((data) => { if (version === requestVersion.current) setter(data); });
       await Promise.all([
         apply(fetchMetrics(), setMetrics),
-        apply(fetchTimeSeries(timeSeriesLimit), (ts) => setTimeSeries(ts.data || [])),
+        apply(fetchTimeSeries(timeSeriesLimit), (ts) => {
+          setTimeSeries(ts.data || []);
+          setLivePoint(ts.live_point ?? null);
+          const liveMs = ts.live_point?.timestamp ? Date.parse(ts.live_point.timestamp) : NaN;
+          if (Number.isFinite(liveMs)) {
+            lastLiveHourRef.current = Math.floor(liveMs / 3600000);
+          }
+        }),
         apply(fetchAnomalies(), (an) => setAnomalies(Array.isArray(an) ? an : [])),
         apply(fetchForecast(), (fc) => setForecast(fc.forecast || [])),
       ]);
@@ -48,11 +58,44 @@ export function useEnergyData(timeSeriesLimit = 168) {
         `${API_BASE_URL}/api/v1/stream/readings?building_id=office_tower_01`,
         { withCredentials: true }
       );
+      eventSource.addEventListener('reading', (event) => {
+        try {
+          const incoming = JSON.parse(event.data);
+          if (incoming?.building_id !== 'office_tower_01' || incoming?.zone_id != null) return;
+          const hourlyKwh = getZoneHourlyKwh(incoming);
+          const tsMs = Date.parse(incoming?.timestamp);
+          if (!Number.isFinite(hourlyKwh) || !Number.isFinite(tsMs)) return;
+
+          const hourBucket = Math.floor(tsMs / 3600000);
+          const prevHour = lastLiveHourRef.current;
+          lastLiveHourRef.current = hourBucket;
+
+          setLivePoint({
+            timestamp: incoming.timestamp,
+            meter_reading_kwh: Number(hourlyKwh.toFixed(2)),
+            outdoor_temperature_c: incoming.outdoor_temperature_c ?? null,
+            is_live: true,
+          });
+          setLastUpdated(new Date());
+
+          if (prevHour !== null && hourBucket > prevHour) {
+            load();
+          }
+        } catch {
+          // Ignore malformed SSE reading payload
+        }
+      });
       eventSource.addEventListener('anomaly', (event) => {
         try {
           const incoming = JSON.parse(event.data);
           if (!incoming?.id) return;
-          setAnomalies((prev) => [incoming, ...prev.filter((item) => item.id !== incoming.id)]);
+          setAnomalies((prev) => {
+            const exists = prev.some((item) => item.id === incoming.id);
+            if (exists) {
+              return prev.map((item) => (item.id === incoming.id ? { ...item, ...incoming } : item));
+            }
+            return [incoming, ...prev];
+          });
         } catch {
           // Ignore malformed SSE anomaly payload
         }
@@ -67,10 +110,14 @@ export function useEnergyData(timeSeriesLimit = 168) {
 
   const refetch = useCallback(() => load(), [load]);
 
+  const applyAnomalyUpdate = useCallback((anomalyId, patch) => {
+    setAnomalies((prev) => prev.map((item) => (item.id === anomalyId ? { ...item, ...patch } : item)));
+  }, []);
+
   const syncedMetrics = useMemo(() => {
     if (!metrics) return null;
     if (metrics.source !== 'live_db' && anomalies.length === 0) return metrics;
-    const active = anomalies.filter((a) => String(a?.status || 'OPEN').toUpperCase() !== 'IGNORED');
+    const active = anomalies.filter((a) => !['RESOLVED', 'IGNORED'].includes(String(a?.status || 'OPEN').toUpperCase()));
     const wasteVnd = active.reduce((sum, a) => sum + Number(a?.estimated_waste_vnd ?? 0), 0);
     const wasteUsd = active.reduce((sum, a) => sum + Number(a?.estimated_waste_usd ?? 0), 0);
     return {
@@ -81,5 +128,5 @@ export function useEnergyData(timeSeriesLimit = 168) {
     };
   }, [metrics, anomalies]);
 
-  return { metrics: syncedMetrics, timeSeries, anomalies, forecast, loading, error, lastUpdated, refetch };
+  return { metrics: syncedMetrics, timeSeries, livePoint, anomalies, forecast, loading, error, lastUpdated, refetch, applyAnomalyUpdate };
 }
